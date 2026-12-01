@@ -20,6 +20,8 @@ from .design_history import is_real_run
 from .farfield import load_coverage_snapshots
 from .learning_contract import stored_contract
 from .pareto import archive_from_runs
+from .optimize import requirement_value
+from .study_followups import assess_followups, evidence_run_id
 from .pattern_acceptance import AngularCoverageSpec, assess_angular_coverage
 from .parametric.registry import get_case as resolve_registration
 from .recommend import recommend_from_runs
@@ -129,12 +131,15 @@ class DesignStudy:
         entry = archive_from_runs(self.case, [row])
         baseline = next(iter(entry.entries.values()), None)
         metrics = {k: v for k, v in (baseline.metrics if baseline else {}).items() if k not in self.derived}
+        for constraint in self.case.constraints:
+            metrics.setdefault(constraint.id, requirement_value(metrics, constraint))
+        bound_run = evidence_run_id(row)
         band = coverage = None
         if self.band:
             options = dict(source="MEASURED", required_width_ghz=self.width)
             if row.get("touchstone"):
                 artifact = row["touchstone"]
-                if row.get("s11_points") or not isinstance(artifact, dict) or artifact.get("run_id") != row["run_id"]:
+                if row.get("s11_points") or not isinstance(artifact, dict) or artifact.get("run_id") != bound_run:
                     raise ValueError("Touchstone requires one run-bound manifest (path, run_id, sha256)")
                 band = assess_touchstone_requirement(artifact["path"], self.band, **options)
                 if band["artifact"]["sha256"].lower() != str(artifact.get("sha256", "")).lower():
@@ -147,17 +152,18 @@ class DesignStudy:
             snapshots = list(row.get("coverage_snapshots", []))
             for file in row.get("coverage_files", []):
                 imported = load_coverage_snapshots(file)
-                if any(s.get("run_id") != row["run_id"] for s in imported):
+                if any(s.get("run_id") != bound_run for s in imported):
                     raise ValueError("external far-field data must identify the same run")
                 snapshots.extend(imported)
-            if any(s.get("run_id", row["run_id"]) != row["run_id"] for s in snapshots):
+            if any(s.get("run_id", bound_run) != bound_run for s in snapshots):
                 raise ValueError("far-field data belong to a different run")
             coverage = assess_angular_coverage(snapshots, self.coverage)
             metrics.update({k: v for k, v in coverage["metrics"].items() if k in self.derived and v is not None})
         base_ok = baseline is not None and baseline.feasible
         metrics["case_evidence_margin"] = 1. if base_ok else -1.
         passed = base_ok and (not band or band["measured_pass"]) and (not coverage or coverage["status"] == "SAMPLED_PASS")
-        complete = (baseline is not None and all(metrics.get(c.kind) is not None for c in [*self.case.constraints, *self.case.objectives])
+        complete = (baseline is not None and all(requirement_value(metrics, c) is not None
+                                                  for c in [*self.case.constraints, *self.case.objectives])
                     and (not band or band["coverage_complete"])
                     and (not coverage or "coverage_margin_db" in coverage["metrics"]))
         return {"run_id": row["run_id"], "params": row["params"], "metrics": metrics, "base_pass": base_ok,
@@ -235,23 +241,30 @@ class DesignStudy:
             if row.get("status") == "COMPLETED":
                 report = self._assess(row)
                 reports.append(report)
-                row = {**row, "_recorded_constraint_metrics": row.get("metrics") or {}, "metrics": report["metrics"]}
             compatible.append(row)
+
+        reports, supplementary, followups = assess_followups(compatible, reports, self._assess)
+        waiting_for_export = {(n["anchor_run_id"], n["kind"]) for n in followups if n["status"] == "UNIFIED_EXPORT_REQUIRED"}
+        metrics_by_run = {r["run_id"]: r["metrics"] for r in reports}
+        compatible = [{**r, "_recorded_constraint_metrics": r.get("metrics") or {}, "metrics": metrics_by_run[r["run_id"]]}
+                      if r["run_id"] in metrics_by_run else r for r in compatible]
+        research_rows = [r for r in compatible if r["run_id"] not in supplementary]
+        research_reports = [r for r in reports if r["run_id"] not in supplementary]
 
         def objective_vector(report, field="metrics"):
             values = report[field]
             return tuple((-1 if o.direction == "minimize" else 1) * values[o.kind]
                          if values.get(o.kind) is not None else -math.inf for o in self.objectives)
 
-        feasible = [r for r in reports if r["sampled_pass"] and all(math.isfinite(v) for v in objective_vector(r))]
+        feasible = [r for r in research_reports if r["sampled_pass"] and all(math.isfinite(v) for v in objective_vector(r))]
         def front(rows, field="metrics"):
             vectors = [objective_vector(r, field) for r in rows]
             return [row["run_id"] for row, v in zip(rows, vectors) if not any(
                 all(a >= b for a,b in zip(other, v)) and any(a > b for a,b in zip(other, v)) for other in vectors)]
         nominal_front = front(feasible)
-        ranked = sorted(reports, key=lambda r: (r["run_id"] in nominal_front, r["base_pass"],
+        ranked = sorted(research_reports, key=lambda r: (r["run_id"] in nominal_front, r["base_pass"],
                                                  objective_vector(r), r["run_id"]), reverse=True)
-        progress = feasibility_progress(reports, self.constraints, compatible)
+        progress = feasibility_progress(research_reports, self.constraints, research_rows)
         if not nominal_front and progress["repair_run_ids"]:
             order = {rid: i for i, rid in enumerate(progress["repair_run_ids"])}
             ranked.sort(key=lambda r: order.get(r["run_id"], len(order)))
@@ -262,14 +275,14 @@ class DesignStudy:
         learning_case = SimpleNamespace(case_id=self.case.case_id, family=self.case.family,
             objectives=self.objectives, constraints=self.constraints + [_Margin("case_evidence_margin")])
         feedback = ActionFeedback(action_ledger, self.identity, builder_hash, record=record_actions)
-        feedback.reconcile(compatible, reports, learning_case)
+        feedback.reconcile(compatible, reports, learning_case, supplementary=supplementary)
         pending_ids.update(o["action_id"] for o in feedback.outcomes
                            if o["kind"] in {"frequency", "coverage"} and o["observed_value"] == 1)
         from .action_cost import fit_action_scorer
         from .surrogate.feasibility import fit_feasibility
         scorer = fit_action_scorer(compatible, self.space, case_id=self.case.case_id,
                                    recipe_id=self.profile["recipe_id"], cost_seconds=self.costs)
-        classifier = fit_feasibility(self.space, [(r["params"], r["sampled_pass"]) for r in reports if r["complete"]])
+        classifier = fit_feasibility(self.space, [(r["params"], r["sampled_pass"]) for r in research_reports if r["complete"]])
         offers, rejected = [], []
         def action_id(kind, params, frequency=None, run_id=None, repeat_slot=None):
             geometry = kind in {"geometry", "interaction", "tolerance"}
@@ -309,14 +322,14 @@ class DesignStudy:
         base = ranked[0]["params"] if ranked else self.space.default()
         bounds = [(0, len(p.choices)-1) if p.kind == "choice" else (p.low, p.high) for p in self.specs]
         if not nominal_front and progress["repair_run_ids"]:
-            proposals = feasibility_candidates(self.space, reports, progress, count=count, seed=seed,
+            proposals = feasibility_candidates(self.space, research_reports, progress, count=count, seed=seed,
                 validator=available_geometry, anchor_run_id=anchor_run_id)
             geometry = {"method": "feasibility_first", "trained_on": 0}
             for item in proposals:
                 offer("geometry", item["params"], 1., item["reason"],
                       detail={"search_role": item["role"], "anchor_run_id": item.get("anchor_run_id")})
         else:
-            geometry = recommend_from_runs(compatible + pending_queue, names=self.names, bounds=bounds, parameter_specs=self.specs,
+            geometry = recommend_from_runs(research_rows + pending_queue, names=self.names, bounds=bounds, parameter_specs=self.specs,
                 case=learning_case, count=count, seed=seed, defaults=base, validator=available_geometry,
                 geometry_estimator=lambda p: scorer.estimate("geometry", p))
             for item in geometry["recommendations"]:
@@ -327,11 +340,11 @@ class DesignStudy:
             # Concentrate verification on the best measured designs. Include nominal front ties.
             refine = rank < 2 or rid in nominal_front
             importance = 1. / (1. + rank / 4.)
-            if self.band and refine:
+            if self.band and refine and (rid, "frequency") not in waiting_for_export:
                 for i, point in enumerate(row["band"]["suggestions"]):
                     offer("frequency", params, 2.*importance/(1.+i), point["reason"],
                           run_id=rid, frequency=point["frequency_ghz"], detail=point)
-            if self.coverage and refine:
+            if self.coverage and refine and (rid, "coverage") not in waiting_for_export:
                 unverified = row["coverage"]["unverified_frequencies_ghz"]
                 if row["coverage"].get("reason") and not row["coverage"]["metrics"]:
                     unverified = self.coverage.frequencies_ghz
@@ -344,9 +357,9 @@ class DesignStudy:
             if self.profile.get("tolerance") and (refine or row["sampled_pass"]):
                 tol = self.profile["tolerance"]
                 # case_evidence_margin preserves the guard verdict, including multiple limits of the same kind.
-                checks = {c.kind: (c.operator, c.target) for c in self.constraints}
+                checks = {c.id: (c.operator, c.target) for c in self.constraints}
                 checks["case_evidence_margin"] = (">=", 0.)
-                robustness = plan_tolerance_study(self.space, params, measurements=compatible,
+                robustness = plan_tolerance_study(self.space, params, measurements=research_rows,
                     keys=[o.kind for o in self.objectives], constraints=checks,
                     objective_directions={o.kind: o.direction for o in self.objectives}, **tol)
                 diagnostics.append({"run_id": rid, **robustness})
@@ -363,7 +376,7 @@ class DesignStudy:
             for sx, sy in ((-1,-1), (1,1), (-1,1), (1,-1)):
                 p = {**base, x: float(Decimal(str(base[x])) + sx*Decimal(str(dx))),
                      y: float(Decimal(str(base[y])) + sy*Decimal(str(dy)))}
-                corners[sx, sy] = [r for r in reports if r["params"] == p and r["complete"]]
+                corners[sx, sy] = [r for r in research_reports if r["params"] == p and r["complete"]]
                 offer("interaction", p, 1.5,
                       "paired parameter perturbation", run_id=ranked[0]["run_id"], detail=[x,y])
             contrasts = {}
@@ -402,12 +415,12 @@ class DesignStudy:
                 if replacement is not None:
                     total += replacement["estimated_seconds"] - selected[i]["estimated_seconds"]
                     selected[i] = replacement
-        feedback.save(selected, reports)
+        feedback.save(selected, research_reports)
         robust_rows = [r for r in diagnostics if r["complete"] and r["scenario_pass_fraction"] == 1
                        and any(f["run_id"] == r["run_id"] for f in feasible)]
         return {"profile_id": self.profile["profile_id"], "revision": self.profile["revision"], "builder_sha256": builder_hash,
                 "profile_sha256": self.identity, "case_id": self.case.case_id, "recipe_id": self.profile["recipe_id"],
-                "assessments": reports, "nominal_front": nominal_front,
+                "assessments": reports, "followup_evidence": followups, "nominal_front": nominal_front,
                 "tested_tolerance_front": front(robust_rows, "verified_worst_objectives"),
                 "tolerance_studies": diagnostics, "excluded": excluded,
                 "recommendation_method": geometry["method"], "trained_on": geometry["trained_on"],

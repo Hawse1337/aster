@@ -21,7 +21,7 @@ import sqlite3
 from .band_acceptance import _read_s1p_evidence
 from .farfield import artifact_dir, load_coverage_snapshots
 from .learning_contract import finite_metrics, stored_contract
-from .optimize import evaluate_constraints
+from .optimize import evaluate_constraints, scoped_metrics
 
 
 _DIAGNOSTIC = {"FAILED", "MODEL_FAILED", "TIMEOUT", "STALLED", "BUDGET_EXCEEDED",
@@ -222,7 +222,7 @@ def _solve_origin(job, record):
     return "unverified"
 
 
-def _guard_row(db, campaign, job, case, contract, kinds, record, origin):
+def _guard_row(db, campaign, job, case, contract, record, origin):
     guard_id = job["guard_run_id"]
     if not isinstance(guard_id, str) or guard_id.lower().startswith("dry-"):
         return None
@@ -279,10 +279,10 @@ def _guard_row(db, campaign, job, case, contract, kinds, record, origin):
     raw = db.execute("SELECT name,value,passed FROM metrics WHERE run_id=?", (guard_id,))
     values, checks = {}, {}
     for name, value, passed in raw:
-        values[kinds.get(name, name)] = value
+        values[name] = value
         if passed is not None:
             checks[name] = passed == 1
-    metrics = finite_metrics(values)
+    metrics = scoped_metrics(case, values)
     _, violations, _ = evaluate_constraints(metrics, case)
     for c in case.constraints:
         if checks.get(c.id) is not True:
@@ -329,7 +329,6 @@ def load_study_history(campaign: Path, case) -> list[dict]:
             rows.append(row)
     path = campaign / "campaign.sqlite"
     if groups and path.is_file():
-        kinds = {m["id"]: m["kind"] for m in case.to_spec()["metrics"]}
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             db.row_factory = sqlite3.Row
             db.execute("BEGIN")  # Read runs and metrics in the same snapshot.
@@ -354,7 +353,7 @@ def load_study_history(campaign: Path, case) -> list[dict]:
                 job = claims[0]
                 contract = _identity(job, case)
                 if contract:
-                    row = _guard_row(db, campaign, job, case, contract, kinds, record, origins[job["run_id"]])
+                    row = _guard_row(db, campaign, job, case, contract, record, origins[job["run_id"]])
                     if row is not None:
                         rows.append(row)
     return sorted(rows, key=lambda r: (r.get("created_utc") or r.get("started_utc") or "",

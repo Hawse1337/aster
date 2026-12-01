@@ -12,12 +12,14 @@ from dataclasses import asdict, dataclass, replace
 import json
 import math
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
 from .core import Candidate, CaseSpec, Constraint, ParamSpace, ParamSpec, latin_hypercube
+from .design_history import is_real_run
 from .metrics import Normalisation, _volume, normalisation_from_case
-from .optimize import Evaluation, constraint_violation, evaluate_constraints, pareto_archive
+from .optimize import Evaluation, evaluate_constraints, pareto_archive, requirement_value
 
 ARMS = ("nsga2", "bayesian")
 SOURCES = ("MEASURED", "ANALYTIC")
@@ -32,6 +34,21 @@ class Attempt:
     acceptance_passed: bool = False
 
 
+def _check_source(source, row):
+    origin = row.get("origin", {})
+    if not isinstance(origin, dict):
+        raise ValueError("invalid attempt origin")
+    if (row.get("source") != source or row.get("status") == "PREDICTED"
+            or str(origin.get("source", "")).upper() == "PREDICTED"):
+        raise ValueError("attempt source does not match the comparison")
+    if source == "MEASURED":
+        if not is_real_run(row) or not is_real_run(origin):
+            raise ValueError("measured attempt has conflicting evidence provenance")
+        if row.get("status") == "COMPLETED" and (
+                not isinstance(row.get("run_id"), str) or not row["run_id"].strip()):
+            raise ValueError("completed measurement requires its run ID")
+
+
 def _positive(value, name):
     if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
         raise ValueError(f"{name} must be positive and finite")
@@ -41,7 +58,7 @@ def _positive(value, name):
 def _signed_constraints(case, entry):
     margins = []
     for c in case.constraints:
-        gap = entry.metrics[c.kind] - c.target
+        gap = requirement_value(entry.metrics, c) - c.target
         delta = -gap if c.operator == ">=" else abs(gap) if c.operator == "==" else gap
         margins.append(delta / c.violation_scale)
     return margins
@@ -76,13 +93,13 @@ class _Arm:
         attempt = self.callback(self.name, stage, candidate, cap)
         e = attempt.evaluation
         seconds = _positive(attempt.seconds, "attempt.seconds")
-        if (attempt.source != self.source or e.status == "PREDICTED"
-                or str(e.origin.get("source", "")).upper() == "PREDICTED"):
-            raise ValueError("attempt source does not match the comparison")
+        origin = {key: deepcopy(e.origin[key]) for key in
+                  ("source", "dry_run", "is_prediction", "mode", "run_id", "fidelity", "guard_run_id")
+                  if key in e.origin}
+        _check_source(self.source, {"source": attempt.source, "status": e.status,
+                                    "origin": origin, "run_id": e.run_id})
         if e.candidate_id != candidate.candidate_id or e.params != candidate.params or e.family_id != candidate.family_id:
             raise ValueError("executor returned a different candidate")
-        if self.source == "MEASURED" and e.status == "COMPLETED" and not e.run_id:
-            raise ValueError("completed measurement requires its run ID")
         if e.run_id and any(prior["run_id"] == e.run_id for prior in self.events):
             raise ValueError("independent attempts must have distinct run IDs")
         if not isinstance(attempt.acceptance_passed, bool) or (attempt.acceptance_passed and stage != "verification"):
@@ -94,7 +111,7 @@ class _Arm:
         eligible = bool(on_time and scores is not None and e.status == "COMPLETED" and e.feasible and feasible)
         row = {"stage": stage, "method": self.method, "candidate_id": e.candidate_id,
                "params": dict(e.params), "run_id": e.run_id, "status": e.status, "source": self.source,
-               "seconds": seconds, "end_seconds": self.spent, "within_allocation": on_time,
+               "origin": origin, "seconds": seconds, "end_seconds": self.spent, "within_allocation": on_time,
                "metrics": {k: v if v is not None and math.isfinite(v) else None for k, v in e.metrics.items()},
                "feasible": eligible, "scaled": scores if eligible else None,
                "accepted": eligible and attempt.acceptance_passed}
@@ -123,7 +140,7 @@ def _bayes(arm, seed, batch, max_attempts, method):
             break
         rows = [e for e in arm.cache.values() if e.status == "COMPLETED"
                 and _scores(case, e, arm.norm) is not None
-                and all(e.metrics.get(c.kind) is not None and math.isfinite(e.metrics[c.kind]) for c in case.constraints)
+                and all(requirement_value(e.metrics, c) is not None for c in case.constraints)
                 and (e.feasible or any(g > 0 for g in _signed_constraints(case, e)))]
         points = []
         arm.method = "lhs_cold_start"
@@ -262,8 +279,9 @@ def summarize(ledger, checkpoints=None):
         observed_ids, candidates, feasible_ids, verified_ids = set(), set(), set(), set()
         for row in events:
             stage = row["stage"]
-            if row["source"] != source or row["status"] == "PREDICTED" or stage not in ("screening", "search", "verification"):
-                raise ValueError("mixed sources, predicted result or unknown stage")
+            _check_source(source, row)
+            if stage not in ("screening", "search", "verification"):
+                raise ValueError("unknown stage")
             order = ("screening", "search", "verification").index(stage)
             if order < stage_order:
                 raise ValueError("invalid phase order")
@@ -279,8 +297,6 @@ def summarize(ledger, checkpoints=None):
             rid, cid = row["run_id"], row["candidate_id"]
             if cid != Candidate(spec["family"], space.validate(row["params"])).candidate_id:
                 raise ValueError("recorded parameters do not match candidate identity")
-            if source == "MEASURED" and row["status"] == "COMPLETED" and not rid:
-                raise ValueError("missing measurement run ID")
             if rid and (rid in observed_ids or (order and rid in used_ids)):
                 raise ValueError("measurement run ID reused across independent attempts")
             if rid:
@@ -305,9 +321,9 @@ def summarize(ledger, checkpoints=None):
                         or scores.shape != (len(ref),) or not np.all(np.isfinite(scores))):
                     raise ValueError("invalid feasible evidence")
                 metrics = row["metrics"]
-                values = [metrics.get(o["kind"]) for o in spec["objectives"]]
+                values = [metrics.get(o["id"], metrics.get(o["kind"])) for o in spec["objectives"]]
                 if (any(v is None or not math.isfinite(v) for v in values)
-                        or any(constraint_violation(metrics.get(c.kind), c) for c in constraints)):
+                        or not evaluate_constraints(metrics, SimpleNamespace(constraints=constraints))[0]):
                     raise ValueError("claimed feasible result lacks objective or constraint evidence")
                 expected = norm.scale([v if o["direction"] == "minimize" else -v
                                        for o, v in zip(spec["objectives"], values)])

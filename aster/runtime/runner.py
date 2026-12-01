@@ -147,7 +147,7 @@ class RealRunManager:
     verify_frequencies_ghz: tuple[float, ...] = ()
     """Extra single-point discrete sweeps that cross-check an interpolating sweep at chosen frequencies."""
     bridge_kind: str = "auto"
-    kill_on_stall: Callable[[], Any] | None = None
+    kill_on_stall: Callable[[int], bool] | None = None
     keep_pattern_reports: bool = True
     """Rebuild and keep the 3D / E / H / EH-overlay reports in the solved project after a run.
 
@@ -717,31 +717,25 @@ class RealRunManager:
         telemetry = self._telemetry.get(job.run_id)
         if telemetry is not None:
             telemetry.add_budget("recovery", time.monotonic() - attempt.started)
-        self._kill_owned(attempt)
+        stopped = self._kill_owned(attempt)
         if attempt.thread is not None:
             attempt.thread.join(timeout=float(self.recovery_grace_s))
-        if attempt.thread is not None and attempt.thread.is_alive():
+        if not stopped or (attempt.thread is not None and attempt.thread.is_alive()):
             attempt.abandoned = True
             return Outcome(terminal=True,
-                           reason=("attempt %d did not stop within %.0f s after its solver was "
-                                   "killed: %s" % (attempt.number, self.recovery_grace_s, detail)))
+                           reason=("attempt %d: solver ownership or shutdown unconfirmed: %s"
+                                   % (attempt.number, detail)))
         self._close_attempt_bridge(attempt)
         return Outcome(reason=detail)
 
-    def _kill_owned(self, attempt: "Attempt") -> None:
-        """Terminate this attempt's AEDT/HF3D process tree - never by process name."""
-        if attempt.owned_pid is None:
-            return
-        token = int(attempt.owned_pid)
+    def _kill_owned(self, attempt: "Attempt") -> bool:
+        """Only a launcher with an ownership record may retire this desktop."""
+        if self.kill_on_stall is None or attempt.owned_pid is None:
+            return False
         try:
-            if self.kill_on_stall is not None:
-                self.kill_on_stall(token)
-            else:
-                from ..stall import kill_process_tree
-                kill_process_tree(token)
-        except Exception:  # noqa: BLE001 - a failed kill becomes the recovery decision above
-            pass
-        self._log_line("killed owned pid %s for attempt %d" % (token, attempt.number))
+            return bool(self.kill_on_stall(int(attempt.owned_pid)))
+        except Exception:
+            return False
 
     def _close_attempt_bridge(self, attempt: "Attempt") -> None:
         bridge = attempt.bridge
@@ -839,19 +833,7 @@ class RealRunManager:
                              on_stall=lambda status: self._on_stall())
 
     def _on_stall(self) -> None:
-        """Kill the solver so the retry starts from a clean desktop."""
-        killer = self.kill_on_stall
-        if killer is None:
-            try:
-                from ..stall import kill_solvers  # noqa: PLC0415
-
-                killer = kill_solvers
-            except Exception:  # noqa: BLE001
-                return
-        try:
-            killer()
-        except Exception:  # noqa: BLE001 - killing is best effort
-            pass
+        self._log_line("stall detected without an owning attempt; manual recovery required")
 
     def _failure_reason(self, bridge: Any, run_id: str | None) -> tuple[str, str]:
         """Pull the guard's error code (e.g. E_NOT_CONVERGED) out of the stage log."""

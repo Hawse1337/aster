@@ -80,6 +80,26 @@ class PairedComparisonTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.run_pair(bad_call)
 
+    def test_measured_source_cannot_override_analytic_origin_or_dry_id(self):
+        for origin, rid in [({"source": "ANALYTIC"}, "native"), ({"dry_run": True}, "native"),
+                            ({"mode": "dry"}, "native"), ({}, "dry-sim")]:
+            def inconsistent(arm, phase, candidate, remaining):
+                attempt = self.perform(arm, phase, candidate, remaining)
+                attempt.evaluation.origin = origin
+                attempt.evaluation.run_id = rid
+                return attempt
+            with self.subTest(origin=origin, rid=rid), self.assertRaisesRegex(ValueError, "provenance"):
+                self.run_pair(inconsistent)
+        result = self.run_pair(self.perform)
+        changed = copy.deepcopy(result)
+        changed["arms"]["nsga2"][-1]["origin"] = {"source": "ANALYTIC"}
+        with self.assertRaisesRegex(ValueError, "provenance"):
+            summarize(changed)
+        for arm in result["arms"].values():
+            for entry in arm:
+                entry.pop("origin")  # existing ledgers remain readable
+        self.assertEqual(summarize(result)["time_axis"], "serial_solver_seconds")
+
     def test_reject_different_initial_histories_or_reused_verification(self):
         r = self.run_pair(self.perform)
         changed = copy.deepcopy(r)

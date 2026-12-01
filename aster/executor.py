@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Protocol, Sequence
 
 from .core import Candidate, CaseSpec
-from .optimize import Evaluation, evaluate_constraints
+from .optimize import Evaluation, evaluate_constraints, scoped_metrics
 
 TERMINAL = {"COMPLETED", "FAILED", "BUDGET_EXCEEDED", "RECOVERY_REQUIRED"}
 
@@ -150,9 +150,6 @@ class GuardExecutor:
 
             bridge = InProcessBridge()
         self.bridge = bridge
-        self._kind_by_id = {
-            metric["id"]: metric["kind"] for metric in case.to_spec()["metrics"]
-        }
 
     # ------------------------------------------------------------------ helpers
     @staticmethod
@@ -171,14 +168,6 @@ class GuardExecutor:
         enriched = dict(metrics)
         enriched[EFFICIENCY_METRIC] = value
         return enriched
-
-    def _metrics_by_kind(self, metrics: dict[str, Any]) -> dict[str, float | None]:
-        kind_values: dict[str, float | None] = {}
-        for metric_id, payload in (metrics or {}).items():
-            kind = self._kind_by_id.get(metric_id, metric_id)
-            value = payload.get("value") if isinstance(payload, dict) else payload
-            kind_values[kind] = None if value is None else float(value)
-        return kind_values
 
     def _wait(self, run_id: str) -> dict[str, Any]:
         deadline = time.monotonic() + float(self.config.timeout_s) + 600.0
@@ -212,7 +201,7 @@ class GuardExecutor:
             timeout_s=self.config.timeout_s,
         )
         if submitted.get("cached") and submitted.get("status") == "COMPLETED":
-            metrics = self._metrics_by_kind(submitted.get("metrics") or {})
+            metrics = scoped_metrics(self.case, submitted.get("metrics") or {})
             status = "COMPLETED"
             run_id = submitted.get("run_id")
             checks = submitted.get("metric_checks")
@@ -232,9 +221,13 @@ class GuardExecutor:
             finally:
                 self.current_run_id = None
             status = str(final.get("status") or "FAILED")
+            if final.get("run_id", run_id) != run_id or (status == "COMPLETED" and not final.get("terminal")):
+                status = "RECOVERY_REQUIRED"
             details = final.get("metrics") or {}
-            metrics = self._metrics_by_kind(details)
+            metrics = scoped_metrics(self.case, details)
             checks = {name: row.get("passed") for name, row in details.items() if isinstance(row, dict)}
+        if not run_id and status == "COMPLETED":
+            status = "RECOVERY_REQUIRED"
         metrics = self._with_radiation_efficiency(metrics)
         _, violations, _ = evaluate_constraints(metrics, self.case)
         if status == "COMPLETED":

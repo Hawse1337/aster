@@ -121,10 +121,12 @@ def finite_metrics(metrics: Mapping[str, Any]) -> dict[str, float | None]:
 
 def constraint_values(metrics: Mapping[str, Any], case: Any) -> list[float] | None:
     """Signed, scaled hard constraints, with feasibility defined by g <= 0."""
-    values = finite_metrics(metrics)
+    from .optimize import requirement_value, scoped_metrics
+
+    values = scoped_metrics(case, metrics)
     result = []
     for constraint in case.constraints:
-        value = values.get(constraint.kind)
+        value = requirement_value(values, constraint)
         if value is None:
             return None
         if constraint.operator == "<=":

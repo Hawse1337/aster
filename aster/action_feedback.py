@@ -55,7 +55,7 @@ class ActionFeedback:
             for aid, kind, quote in db.execute("SELECT id,kind,quote FROM study_quotes WHERE scope=?", (self.scope,)):
                 self.quotes[aid, kind] = json.loads(quote)
 
-    def reconcile(self, rows, reports, case):
+    def reconcile(self, rows, reports, case, *, supplementary=()):
         if not self.quotes:
             return
         measured = {r["run_id"]: r for r in reports}
@@ -69,7 +69,7 @@ class ActionFeedback:
             counts[key] = counts.get(key, 0) + 1
         # Absolute HV uses the case's fixed ideal/worst anchors for every call.
         # Incomplete or guard-rejected rows cannot establish a feasible front.
-        candidates = [r for r in rows if r["run_id"] in measured and measured[r["run_id"]]["complete"]
+        candidates = [r for r in rows if r["run_id"] not in supplementary and r["run_id"] in measured and measured[r["run_id"]]["complete"]
                       and measured[r["run_id"]]["sampled_pass"]]
         for row in linked:
             aid, kind = row["study_action_id"], row["action_kind"]

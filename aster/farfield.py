@@ -533,28 +533,40 @@ def view(campaign: Path, run_id: str, frequency_ghz: float | None = None) -> dic
     return response
 
 def load_coverage_snapshots(path: str | Path) -> list[dict[str, Any]]:
-    """Read an explicitly identified realized-gain JSON snapshot or native CSV.
+    """Load measured absolute realized gain for angular coverage assessments."""
+    return load_pattern_snapshots(path, "dB(RealizedGainTotal)")
+
+
+def load_pattern_snapshots(path: str | Path, quantity: str, *, csv_metadata=None) -> list[dict[str, Any]]:
+    """Read an explicitly identified absolute gain JSON snapshot or native CSV.
 
     A CSV requires a sibling <file>.csv.meta.json naming the coordinate system,
     source and SHA-256 of the exact CSV bytes. JSON samples use the existing
-    [GHz, theta degrees, phi degrees, absolute realized dBi] snapshot convention.
+    [GHz, theta degrees, phi degrees, absolute gain dBi] snapshot convention.
     """
     import hashlib
     import io
 
     path = Path(path)
     raw = path.read_bytes()
-    quantity = "dB(RealizedGainTotal)"
+    if quantity not in {"dB(GainTotal)", "dB(RealizedGainTotal)"}:
+        raise ValueError("expected absolute total or realized gain")
     native_units = {"frequency": "GHz", "theta": "deg", "phi": "deg", "gain": "dBi"}
     if path.suffix.lower() == ".csv":
+        meta = csv_metadata
         sidecar = path.with_name(path.name + ".meta.json")
-        if not sidecar.is_file():
+        if sidecar.is_file():
+            native = json.loads(sidecar.read_text(encoding="utf-8-sig"))
+            if not isinstance(native, dict) or (meta is not None and
+                    (not isinstance(meta, dict) or any(meta[k] != native[k] for k in meta.keys() & native.keys()))):
+                raise ValueError("manifest and native sidecar metadata disagree")
+            meta = {**native, **(meta or {})}
+        elif meta is None:
             raise ValueError(f"missing coordinate-system metadata {sidecar}")
-        meta = json.loads(sidecar.read_text(encoding="utf-8-sig"))
         if not isinstance(meta, dict) or meta.get("sha256", "") != hashlib.sha256(raw).hexdigest():
             raise ValueError("metadata SHA-256 does not match CSV")
         if meta.get("quantity", quantity) != quantity:
-            raise ValueError("metadata quantity differs from absolute realized gain")
+            raise ValueError(f"metadata quantity differs from {quantity}")
         reader = csv.reader(io.StringIO(raw.decode("utf-8-sig"), newline=""))
         header = next(reader, [])
         indices, units = [], []
@@ -576,7 +588,7 @@ def load_coverage_snapshots(path: str | Path) -> list[dict[str, Any]]:
         scales = (frequency_scale[units[0]], angle_scale[units[1]], angle_scale[units[2]], 1)
         # Additional sweep-family columns must identify one variation. Mixing two
         # variations on disjoint grid cells could fabricate a passing response.
-        other_gain = re.compile(r"dB\((GainTotal|DirectivityTotal)\)\s*(?:\[[^\]]*\])?", re.IGNORECASE)
+        other_gain = re.compile(r"dB\((GainTotal|RealizedGainTotal|DirectivityTotal)\)\s*(?:\[[^\]]*\])?", re.IGNORECASE)
         extra = [i for i, title in enumerate(header)
                  if i not in indices and not other_gain.fullmatch(title.strip())]
         variation = None
@@ -592,9 +604,11 @@ def load_coverage_snapshots(path: str | Path) -> list[dict[str, Any]]:
             variation = current
             samples.append([float(row[i])*scale for i,scale in zip(indices, scales)])
     elif path.suffix.lower() == ".json":
+        if csv_metadata is not None:
+            raise ValueError("external metadata is only supported for native CSV")
         meta = json.loads(raw.decode("utf-8-sig"))
         if not isinstance(meta, dict) or meta.get("quantity") != quantity:
-            raise ValueError("expected explicit dB(RealizedGainTotal) data")
+            raise ValueError(f"expected explicit {quantity} data")
         if "units" in meta and meta["units"] != native_units:
             raise ValueError("JSON sample units must be GHz, degrees and dBi")
         samples = meta.get("samples")
@@ -602,7 +616,8 @@ def load_coverage_snapshots(path: str | Path) -> list[dict[str, Any]]:
         raise ValueError("expected a .csv or .json far-field file")
     if meta.get("normalized") or meta.get("normalised"):
         raise ValueError("normalized patterns cannot supply absolute realized gain")
-    if (meta.get("source") != "MEASURED" or not isinstance(meta.get("coordinate_system"), str)
+    from .design_history import is_real_run
+    if (meta.get("source") != "MEASURED" or not is_real_run(meta) or not isinstance(meta.get("coordinate_system"), str)
             or not meta["coordinate_system"].strip() or meta.get("angle_definition", "Theta-Phi") != "Theta-Phi"):
         raise ValueError("requires solved data and a recorded theta-phi coordinate system")
     if not isinstance(samples, list) or not samples:
@@ -616,6 +631,7 @@ def load_coverage_snapshots(path: str | Path) -> list[dict[str, Any]]:
     if conflicts:
         raise ValueError("conflicting gains at equivalent angular coordinates")
     snapshots = []
+    digest = hashlib.sha256(raw).hexdigest()
     for frequency, points in sorted(groups.items()):
         theta = sorted({t for t,_ in points})
         phi = sorted({p for _,p in points})
@@ -625,7 +641,8 @@ def load_coverage_snapshots(path: str | Path) -> list[dict[str, Any]]:
                           "coordinate_system": meta["coordinate_system"], "coordinate_system_recorded": True,
                           "run_id": meta.get("run_id"), "solution": meta.get("solution"),
                           "sphere_name": meta.get("sphere_name"), "source_file": str(path.resolve()),
-                          "native_units": native_units,
+                          "native_units": native_units, "sha256": digest,
+                          "recipe_id": meta.get("recipe_id"),
                           "sphere": {"theta_deg": theta, "phi_deg": phi,
                                      "gain_db": [[points[t,p] for p in phi] for t in theta]}})
     return snapshots

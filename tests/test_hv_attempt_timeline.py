@@ -30,3 +30,15 @@ class AttemptTimelineTests(unittest.TestCase):
         archived = hypervolume_progress([guard], case=case)
         self.assertEqual(archived["attempts"][0]["outcome"], "infeasible")
         self.assertEqual(archived["best"], 0)
+
+
+def test_scoped_guard_metrics_share_the_archived_feasibility_verdict():
+    from aster.core import Constraint, Objective
+    case = replace(build_case(), frequency_ghz=(5., 8.),
+        constraints=[Constraint("low", "s11", "<=", -15., band_ghz=(5.,6.)),
+                     Constraint("high", "s11", "<=", -10., band_ghz=(7.,8.))],
+        objectives=[Objective("gain", "peak_gain", "maximize")])
+    row = dict(case=case.case_id, run_id="real-1", status="COMPLETED",
+               metrics={"low": -18., "high": -12., "gain": 7.})
+    result = hypervolume_progress([row], case=case)
+    assert result["attempts"][0]["outcome"] == "eligible" and result["best"] > 0

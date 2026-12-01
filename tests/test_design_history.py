@@ -56,7 +56,7 @@ def test_join_uses_guard_id_ledger_metrics_and_hash_after_move(campaign):
     row, = load_study_history(root, case)
     assert row["job_run_id"] == job["run_id"] and row["run_id"] == row["guard_run_id"] == "guard-1"
     assert row["source"] == "MEASURED" and row["feasible"]
-    assert row["metrics"] == {"peak_gain": 7, "s11_bandwidth": 5, "ripple": 2}
+    assert row["metrics"] == {"peak_gain": 7, "s11_bandwidth": 5, "bandwidth": 5, "ripple": 2}
     assert row["learning_contract"] == job["telemetry"]["learning_contract"]
     art = row["touchstone"]
     assert art["run_id"] == row["run_id"] and Path(art["path"]) == folder / "result.s1p"
