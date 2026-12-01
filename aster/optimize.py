@@ -29,12 +29,42 @@ class Evaluation:
     origin: dict[str, Any] = field(default_factory=dict)
 
     def objective_values(self, objectives: Sequence[Objective]) -> list[float | None]:
-        return [metric_value(self.metrics, o.kind) for o in objectives]
+        return [requirement_value(self.metrics, o) for o in objectives]
 
 
 def metric_value(metrics: dict[str, float | None], kind: str) -> float | None:
     value = metrics.get(kind)
     return value if value is not None and math.isfinite(value) else None
+
+
+def requirement_value(metrics, requirement):
+    """Read a scoped metric before its legacy scalar alias."""
+    key = getattr(requirement, "id", requirement.kind)
+    return metric_value(metrics, key if key in metrics else requirement.kind)
+
+
+def scoped_metrics(case, payload):
+    """Keep metric IDs and expose kind aliases only when the meaning is unambiguous."""
+    from .learning_contract import finite_metrics
+
+    values = finite_metrics({key: row.get("value") if isinstance(row, dict) else row
+                             for key, row in payload.items()})
+    by_kind = {}
+    for constraint in case.constraints:
+        by_kind.setdefault(constraint.kind, []).append(constraint)
+    for objective in getattr(case, "objectives", ()):
+        key = getattr(objective, "id", objective.kind)
+        if key in values:
+            values.setdefault(objective.kind, values[key])
+    for kind, group in by_kind.items():
+        if len({tuple(getattr(c, "band_ghz", ()) or ()) for c in group}) > 1:
+            for constraint in group:
+                values.setdefault(constraint.id, None)
+        else:
+            readings = {values[c.id] for c in group if c.id in values}
+            if len(readings) == 1:
+                values.setdefault(kind, readings.pop())
+    return values
 
 
 def constraint_violation(value: float | None, constraint: Constraint) -> float:
@@ -56,10 +86,11 @@ def constraint_violation(value: float | None, constraint: Constraint) -> float:
 def evaluate_constraints(
     metrics: dict[str, float | None], case: CaseSpec
 ) -> tuple[bool, dict[str, float], float]:
+    metrics = scoped_metrics(case, metrics)
     violations: dict[str, float] = {}
     total = 0.0
     for constraint in case.constraints:
-        violation = constraint_violation(metrics.get(constraint.kind), constraint)
+        violation = constraint_violation(requirement_value(metrics, constraint), constraint)
         if violation > 0:
             violations[constraint.id] = violation
             total += violation
@@ -72,8 +103,8 @@ def dominates(left: Evaluation, right: Evaluation, objectives: Sequence[Objectiv
         raise ValueError("dominance is only defined for feasible candidates")
     better = False
     for objective in objectives:
-        a = metric_value(left.metrics, objective.kind)
-        b = metric_value(right.metrics, objective.kind)
+        a = requirement_value(left.metrics, objective)
+        b = requirement_value(right.metrics, objective)
         if a is None or b is None:
             raise ValueError("objectives require measured values")
         if objective.direction == "maximize":
@@ -156,8 +187,8 @@ def hypervolume_2d(
     for entry in population:
         if not entry.feasible:
             continue
-        x = metric_value(entry.metrics, x_objective.kind)
-        y = metric_value(entry.metrics, y_objective.kind)
+        x = requirement_value(entry.metrics, x_objective)
+        y = requirement_value(entry.metrics, y_objective)
         if x is None or y is None:
             continue
         if x_objective.direction == "minimize":

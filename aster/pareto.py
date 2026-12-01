@@ -10,7 +10,7 @@ from typing import Any, Sequence
 
 from .core import CaseSpec
 from .export import front_rows, progress_rows, write_front_csv, write_front_json
-from .optimize import Evaluation, ParetoArchive, evaluate_constraints
+from .optimize import Evaluation, ParetoArchive, evaluate_constraints, requirement_value, scoped_metrics
 from .learning_contract import finite_metrics, stored_contract
 from .recommend import completed_runs
 
@@ -20,7 +20,6 @@ __all__ = ["archive_from_runs", "export_pareto"]
 def archive_from_runs(case: CaseSpec, runs: Sequence[dict[str, Any]]) -> ParetoArchive:
     """Rebuild a Pareto archive from campaign run records."""
     archive = ParetoArchive(case.objectives)
-    kinds = {metric["id"]: metric["kind"] for metric in case.to_spec()["metrics"]}
     for row in completed_runs(runs):
         contract = stored_contract(row)
         measured_case = row.get("case") or row.get("case_name") or contract.get("case_id")
@@ -38,8 +37,8 @@ def archive_from_runs(case: CaseSpec, runs: Sequence[dict[str, Any]]) -> ParetoA
                 if "passed" in value:
                     checks[name] = value["passed"]
                 value = value.get("value")
-            values[kinds.get(name, name)] = value
-        metrics = finite_metrics(values)
+            values[name] = value
+        metrics = scoped_metrics(case, values)
         if not any(value is not None for value in metrics.values()):
             continue
         _, violations, _ = evaluate_constraints(metrics, case)
@@ -57,7 +56,7 @@ def archive_from_runs(case: CaseSpec, runs: Sequence[dict[str, Any]]) -> ParetoA
                         violations.setdefault(constraint.id, 1000.0)
         feasible = (not violations and row.get("feasible") not in (False, 0)
                     and row.get("constraint_pass") not in (False, 0)
-                    and all(metrics.get(o.kind) is not None for o in case.objectives))
+                    and all(requirement_value(metrics, o) is not None for o in case.objectives))
         total = sum(violations.values())
         archive.add(
             Evaluation(

@@ -11,7 +11,7 @@ from .risk import failure_kind
 
 def _constraint_detail(c, metrics, run):
     derived = c.kind.endswith("_margin_db")
-    value = metrics.get(c.kind)
+    value = metrics.get(c.id, metrics.get(c.kind))
     guard_metrics = run.get("_recorded_constraint_metrics", run.get("metrics")) or {}
     observed = guard_metrics.get(c.id)
     # Distinct per-band constraints may have the same metric kind. Conversely,

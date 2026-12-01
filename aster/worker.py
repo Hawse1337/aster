@@ -49,32 +49,22 @@ def _manager(args: argparse.Namespace, env: config.Environment) -> RealRunManage
         raise SystemExit("no reference project configured; run `AntennaOptimizer.exe --wizard`")
     campaign = Path(args.campaign)
 
-    def ensure_aedt() -> bool:
-        from .aedt_host import aedt_reachable, running_aedt, start_aedt
-        from .stall import kill_solvers
-
-        pids = running_aedt()
-        if pids:
-            usable = next((pid for pid in pids if aedt_reachable(pid)), None)
-            if usable is not None:
-                return True
-            kill_solvers()
-            time.sleep(5)
-        return start_aedt(env.aedt_exe or Path("ansysedt.exe"), args.grpc,
-                          non_graphical=bool(getattr(args, "aedt_ng", False)))
-
     if getattr(args, "approved_builder", None):
         return RealRunManager(
             campaign_dir=campaign, project_source=Path(project), case_name=args.case,
             **approved_model_options(args),
             solve_budget_s=float(args.solve_budget))
 
+    from .aedt_host import SupervisedDesktop
+
+    desktop = SupervisedDesktop(env.aedt_exe or Path("ansysedt.exe"), args.grpc,
+                                bool(getattr(args, "aedt_ng", False)))
     manager = RealRunManager(
         campaign_dir=campaign,
         project_source=Path(project),
         case_name=args.case,
         reuse_project=True,
-        ensure_aedt=ensure_aedt,
+        ensure_aedt=desktop.ensure, pid_provider=desktop.pid, kill_on_stall=desktop.stop,
         solve_budget_s=float(args.solve_budget),
         status_stale_s=float(args.stall_seconds),
         passes=int(args.passes),

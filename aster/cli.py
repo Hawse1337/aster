@@ -124,6 +124,16 @@ def main(argv: list[str] | None = None) -> int:
     from .strategy_comparison import cli as comparison_arguments
     comparison_arguments(sub.add_parser("compare-strategies", help="compare search policies under equal budgets"))
 
+    from . import material_calibration, network_cascade, pattern_study
+    for name, module, help_text in (
+        ("pattern-study", pattern_study, "score measured multi-frequency patterns and compare a baseline"),
+        ("cascade", network_cascade, "cascade a two-port fixture and a one-port antenna"),
+        ("material-calibration", material_calibration, "import frequency-dependent coupon measurements"),
+    ):
+        command = sub.add_parser(name, help=help_text)
+        module.cli(command)
+        command.set_defaults(run_command=module.run_cli)
+
     doctor = sub.add_parser("doctor", help="check the environment needed for real runs")
     doctor.add_argument("--strict", action="store_true", help="exit non-zero on errors")
 
@@ -168,6 +178,11 @@ def main(argv: list[str] | None = None) -> int:
         try:
             return run_cli(args)
         except (ImportError, KeyError, ValueError, TypeError, OSError) as exc:
+            parser.exit(2, f"{exc}\n")
+    if hasattr(args, "run_command"):
+        try:
+            return args.run_command(args)
+        except (KeyError, ValueError, TypeError, OSError) as exc:
             parser.exit(2, f"{exc}\n")
     if args.command == "doctor":
         return _doctor(strict=args.strict)

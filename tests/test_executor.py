@@ -63,6 +63,28 @@ class GuardExecutorTests(unittest.TestCase):
         self.assertEqual(len(bridge.submissions), 1)
         self.assertEqual(bridge.submissions[0]["params"], LENS_PARAMS)
 
+    def test_two_s11_bands_remain_distinct_in_both_orders_and_archive(self):
+        from aster.core import Constraint
+        from aster.pareto import archive_from_runs
+        case = _case()
+        case.constraints = [Constraint("low_s11", "s11", "<=", -15, band_ghz=(5., 6.)),
+                            Constraint("high_s11", "s11", "<=", -10, band_ghz=(7., 8.))]
+        case.frequency_ghz, case.objectives = (5., 8.), []
+        readings = [("low_s11", {"value": -18., "passed": True}),
+                    ("high_s11", {"value": -12., "passed": True})]
+        for ordered in (readings, reversed(readings)):
+            metrics = dict(ordered)
+            executor = GuardExecutor(case, GuardConfig("camp", "proj", "design", pid=1),
+                                     FakeBridge(metrics=metrics))
+            entry = executor.evaluate(case.make_candidate(LENS_PARAMS))
+            self.assertTrue(entry.feasible, entry.violations)
+            row = dict(case=case.case_id, run_id="archived", status="COMPLETED", metrics=metrics)
+            archive = archive_from_runs(case, [row])
+            self.assertTrue(archive.entries["archived"].feasible)
+            self.assertEqual(entry.metrics, {"low_s11": -18., "high_s11": -12.})
+        row["metrics"] = {"s11": -18.}
+        self.assertFalse(archive_from_runs(case, [row]).entries["archived"].feasible)
+
     def test_failed_run_is_infeasible(self):
         case = _case()
         bridge = FakeBridge(run_status="FAILED", metrics={})

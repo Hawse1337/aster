@@ -155,17 +155,10 @@ def _volume(values: np.ndarray, reference: Sequence[float]) -> float:
 
 
 def _case_feasible(metrics: dict[str, Any], case: Any) -> bool:
-    for constraint in case.constraints:
-        try:
-            value = float(metrics[constraint.kind])
-        except (KeyError, TypeError, ValueError):
-            return False
-        if not np.isfinite(value):
-            return False
-        target = float(constraint.target)
-        if not {">=": value >= target, "<=": value <= target, "==": value == target}[constraint.operator]:
-            return False
-    return True
+    from .learning_contract import constraint_values
+
+    residuals = constraint_values(metrics, case)
+    return residuals is not None and all(r <= 0 for r in residuals)
 
 
 def hypervolume_progress(runs: Iterable[dict[str, Any]],

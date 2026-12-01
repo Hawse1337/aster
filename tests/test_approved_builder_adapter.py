@@ -167,3 +167,17 @@ def test_gate_rejects_manifest_without_optimizer(tmp_path: Path):
     gate = campaign_gate(campaign)
     assert gate["passed"] is False
     assert "optimizer_is_aster" in gate["missing"]
+
+
+def test_builder_scores_distinct_s11_bands_from_the_same_export(tmp_path):
+    from aster.approved_builder import metrics_from_artifacts
+    from aster.optimize import evaluate_constraints
+    case = _case(tmp_path / "project.aedt")
+    case.constraints = [Constraint("low", "s11", "<=", -15, band_ghz=(5., 6.)),
+                        Constraint("high", "s11", "<=", -10, band_ghz=(7., 8.))]
+    raw = tmp_path / "result.s1p"
+    raw.write_text("# GHz S DB R 50\n5 -18 0\n6 -18 0\n7 -12 0\n8 -12 0\n")
+    values, evidence = metrics_from_artifacts(case, {}, tmp_path)
+    assert (values["low"], values["high"], values["s11"]) == (-18., -12., -12.)
+    assert evaluate_constraints(values, case)[0]
+    assert evidence["constraint_samples"]["low"]["required_frequencies"] == [5., 6.]

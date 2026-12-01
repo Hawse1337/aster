@@ -33,7 +33,7 @@ from .optimization_gate import (
     record_run,
     write_manifest,
 )
-from .optimize import Evaluation, evaluate_constraints
+from .optimize import Evaluation, evaluate_constraints, requirement_value, scoped_metrics
 from .touchstone import read_touchstone
 
 
@@ -95,13 +95,19 @@ def _required_frequencies(case: CaseSpec) -> list[float]:
     return [float(low) + index for index in range(int(round(float(high) - float(low))) + 1)]
 
 
-def _s11_metric(case: CaseSpec, touchstone: Path) -> tuple[float | None, dict[str, Any]]:
+def _s11_metric(case: CaseSpec, touchstone: Path, band=None) -> tuple[float | None, dict[str, Any]]:
     try:
         points = read_touchstone(touchstone)
     except Exception as exc:  # noqa: BLE001
         return None, {"error": "touchstone parse failed: %s" % exc, "path": str(touchstone)}
-    by_freq = {round(float(freq), 9): float(db) for freq, db in points}
+    by_freq = {}
+    for freq, db in points:
+        key = round(float(freq), 9)
+        by_freq[key] = max(by_freq.get(key, -math.inf), db)
     required = _required_frequencies(case)
+    if band:
+        required = [f for f in required if band[0] <= f <= band[1]]
+        required = sorted(set(required).union(f for f in by_freq if band[0] <= f <= band[1]))
     samples: list[tuple[float, float]] = []
     missing: list[float] = []
     for frequency in required:
@@ -160,7 +166,7 @@ def _result_metrics(result: Mapping[str, Any], case: CaseSpec) -> dict[str, Any]
             candidates.append(inner["metrics"])
     if isinstance(result.get("metrics"), Mapping):
         candidates.append(result["metrics"])
-    kinds = {m.kind for m in (*case.constraints, *case.objectives)}
+    kinds = {key for m in (*case.constraints, *case.objectives) for key in (m.id, m.kind)}
     measured = {}
     for payload in candidates:
         metrics = {
@@ -185,6 +191,11 @@ def metrics_from_artifacts(
         s11, s11_details = _s11_metric(case, s1p)
         metrics["s11"] = s11
         evidence["s11"] = s11_details
+        for constraint in case.constraints:
+            if constraint.kind == "s11" and constraint.band_ghz:
+                value, details = _s11_metric(case, s1p, constraint.band_ghz)
+                metrics[constraint.id] = value
+                evidence.setdefault("constraint_samples", {})[constraint.id] = details
     farfield, farfield_details = _farfield_metrics(artifacts)
     for key, value in farfield.items():
         metrics.setdefault(key, value)
@@ -197,7 +208,7 @@ def metrics_from_artifacts(
         value = metrics.get(requirement.kind)
         if type(value) not in (int, float) or not math.isfinite(value):
             metrics[requirement.kind] = None
-    return metrics, evidence
+    return scoped_metrics(case, metrics), evidence
 
 
 class ApprovedBuilderExecutor:
@@ -280,7 +291,8 @@ class ApprovedBuilderExecutor:
         feasible, violations, total = evaluate_constraints(metrics, self.case)
         # If required measurements were missing, evaluate_constraints marks them
         # infeasible; never fabricate a pass from an absent artifact.
-        missing = [m.kind for m in (*self.case.constraints, *self.case.objectives) if metrics.get(m.kind) is None]
+        missing = [m.id for m in (*self.case.constraints, *self.case.objectives)
+                   if requirement_value(metrics, m) is None]
         status = "COMPLETED" if not missing else "MEASUREMENT_MISSING"
         if status != "COMPLETED":
             feasible = False

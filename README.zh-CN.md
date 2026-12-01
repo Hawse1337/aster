@@ -31,6 +31,16 @@ python -m aster dry-demo --samples 64
 
 `dry-demo` 在解析目标函数上跑完整研究：拉丁超立方采样 + Pareto 存档。
 
+## 复核方向图、匹配件和材料试片
+
+在 Aster 环境内运行 `aster pattern-study --help`、`aster cascade --help` 或 `aster material-calibration --help` 查看参数。
+
+| 命令 | 输入与结果 |
+|---|---|
+| `pattern-study` | 读取多个频率的原生远场，分别计算三种旁瓣定义及各方位的水平带裕量。可与相同配方的基线配对。[方向图配置和样例](docs/pattern_study.md) |
+| `cascade` | 读取匹配件 S2P 和天线 S1P 的复数数据，校验参考面、阻抗和频点，输出组合网络与天线各自的 S11。[级联样例](docs/offline_evidence.md) |
+| `material-calibration` | 从试片 CSV 建立按批次、方向和频率区分的材料配方，供公差研究使用。[试片格式和公差接口](docs/offline_evidence.md#calibrating-a-printed-dielectric) |
+
 ## 真实 AEDT 研究
 
 安装守卫系统（PyAEDT 1.10.0 / AEDT 2026 R1），配置 `ASTER_AEDT_EXE`、`ASTER_GUARD_REPO`、

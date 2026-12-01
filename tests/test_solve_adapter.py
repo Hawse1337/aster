@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from aster.approved_builder import ApprovedBuilderConfig
 from aster.core import CaseSpec, Constraint, FamilySpec, Objective, ParamSpace, ParamSpec
@@ -76,7 +79,7 @@ class _Bridge:
     def status(self, campaign_dir, run_id):
         campaign = Path(campaign_dir)
         return {
-            "status": "COMPLETED",
+            "status": "COMPLETED", "run_id": run_id, "terminal": True,
             "artifact_dir": str(campaign / "runs" / run_id / "artifacts"),
         }
 
@@ -133,3 +136,35 @@ def test_solve_spec_carries_constraints_and_frequency_range(tmp_path: Path):
     executor.evaluate(SimpleNamespace(candidate_id="c2", params={"x": 5.0}))
     assert bridge.spec["frequency_ghz"] == [5.0, 8.0]
     assert bridge.spec["metrics"][0]["kind"] == "s11"
+
+
+@pytest.mark.parametrize("scenario,expected", [
+    ("failed", "FAILED"), ("wrong_id", "RECOVERY_REQUIRED"),
+    ("poll_error", "RECOVERY_REQUIRED"), ("builder_only", "MEASUREMENT_MISSING"),
+])
+def test_solve_requires_its_own_receipt_and_exports(tmp_path, scenario, expected):
+    project = tmp_path / "model.aedt"
+    project.write_text("{}")
+    bridge = _Bridge(project, project)
+    def receipt(campaign, run_id):
+        folder = Path(campaign) / "runs" / run_id / "artifacts"
+        if scenario == "poll_error":
+            raise ConnectionError("unavailable")
+        if scenario == "builder_only":
+            preview = Path(campaign).parent / "solved"
+            preview.mkdir()
+            (preview / "result.s1p").write_bytes((folder / "result.s1p").read_bytes())
+            (folder / "result.s1p").unlink()
+        return dict(run_id="another" if scenario == "wrong_id" else run_id, terminal=True,
+                    status="FAILED" if scenario == "failed" else "COMPLETED", artifact_dir=str(folder))
+    bridge.status = receipt
+    config = ApprovedBuilderConfig(campaign_id="test", campaign_dir=str(tmp_path),
+                                   builder_id="approved", project_path=str(project),
+                                   outdir_root=str(tmp_path / "builds"), port=1234, design="D")
+    solve = GuardedSolveConfig(design="D", run_daemon=False, timeout_s=.05, poll_interval_s=.01)
+    result = GuardedSolveExecutor(_case(project), config, solve, bridge=bridge).evaluate(
+        SimpleNamespace(candidate_id="c", params={"x": 5.}))
+    assert result.status == expected
+    assert not result.feasible
+    assert result.run_id == "solve-run"
+    assert result.metrics.get("s11") is None
