@@ -40,6 +40,19 @@ def _print_skill_install(dest: Path, force: bool) -> int:
     return 0
 
 
+def _module_available(module: str) -> bool:
+    """Return whether a module is importable without crashing on a missing parent.
+
+    ``importlib.util.find_spec("ansys.aedt.core")`` raises ModuleNotFoundError
+    when the parent package (``ansys``) is absent.  For an optional diagnostic
+    dependency that means "not installed", not "abort the whole doctor run".
+    """
+    try:
+        return importlib.util.find_spec(module) is not None
+    except ModuleNotFoundError:
+        return False
+
+
 def _doctor(strict: bool = False) -> int:
     from . import config
     from .version import __version__
@@ -73,7 +86,7 @@ def _doctor(strict: bool = False) -> int:
         ("botorch", "botorch (acquisition extra)", True),
         ("ansys.aedt.core", "pyaedt (guard venv)", True),
     ):
-        found = importlib.util.find_spec(module) is not None
+        found = _module_available(module)
         if found:
             add("OK", label, "importable")
         elif optional:
