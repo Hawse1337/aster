@@ -18,6 +18,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from ..config import Environment
 from ..failures import classify
 
 STAGES = ("QUEUED", "CONNECTING", "MODEL", "SOLVING", "POSTPROCESS", "DONE")
@@ -160,6 +161,7 @@ class RealRunManager:
 
     approved_builder: str | None = None
     builder_outdir: Path | None = None
+    guard_environment: Environment | None = None
 
     def __post_init__(self) -> None:
         self.campaign_dir = Path(self.campaign_dir)
@@ -888,18 +890,43 @@ class RealRunManager:
             # a frozen application cannot import the guard's backend (PyAEDT lives in the venv),
             # so the packaged build talks to the server over stdio instead of importing it
             bridge = self._make_bridge()
-            self._connect_bridge(bridge, pid)
+            try:
+                self._connect_bridge(bridge, pid)
+            except Exception:
+                close = getattr(bridge, "close", None)
+                if close is not None:
+                    close()
+                raise
             self._shared_bridge = bridge
         return self._shared_bridge
 
+    def close(self) -> None:
+        """Release the guard client owned by this manager."""
+        close = getattr(self._shared_bridge, "close", None)
+        self._shared_bridge = None
+        if close is not None:
+            close()
+
     def _make_bridge(self) -> Any:
+        from ..bridge import InProcessBridge, OpenedStdioBridge
         from ..version import frozen
 
-        if frozen() and self.bridge_kind != "in_process":
-            from ..bridge import OpenedStdioBridge
+        environment = self.guard_environment
+        if environment and environment.guard_repo and environment.venv_python:
+            guard_env = {"AEDT_GUARD_ENFORCE": "1", "AEDT_MCP_ALLOW_UNMANAGED": "0",
+                         "AEDT_ALLOW_UNGUARDED": "0", "AEDT_MCP_ALLOW_ARBITRARY_CODE": "0"}
+            if environment.guard_state_dir:
+                guard_env["AEDT_MCP_STATE_DIR"] = str(environment.guard_state_dir)
+            if environment.aedt_version:
+                guard_env["AEDT_VERSION"] = environment.aedt_version
+            if environment.aedt_exe:
+                guard_env["AEDT_INSTALL_DIR"] = str(environment.aedt_exe.parent)
+            return OpenedStdioBridge(command=str(environment.venv_python),
+                                     args=["-B", str(environment.guard_repo / "mcp_server.py")],
+                                     env=guard_env)
 
+        if frozen() and self.bridge_kind != "in_process":
             return OpenedStdioBridge()
-        from ..bridge import InProcessBridge
 
         return InProcessBridge()
 

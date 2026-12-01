@@ -29,6 +29,7 @@ AEDT_DIR_GLOBS = (
     r"D:\ANSYS Inc\v*\AnsysEM\ansysedt.exe",
     r"C:\Program Files\ANSYS Inc\v*\AnsysEM\ansysedt.exe",
     r"C:\Program Files\Ansys Inc\v*\AnsysEM\ansysedt.exe",
+    r"C:\Program Files\AnsysEM\v*\Win64\ansysedt.exe",
 )
 """Where an AEDT installation is looked for, newest version first."""
 
@@ -56,6 +57,7 @@ class Environment:
     aedt_version: str = ""
     source: dict[str, str] = field(default_factory=dict)
     """Where each value came from: ``discovered``, ``config`` or ``env``."""
+    guard_state_dir: Path | None = None
 
     # -- derived ---------------------------------------------------------
     @property
@@ -118,8 +120,14 @@ def discover() -> Environment:
     aedt = _find_aedt()
     if aedt:
         env.aedt_exe = aedt
-        env.aedt_version = aedt.parent.parent.name
+        version = _version_key(aedt)
+        if len(version) == 3:
+            decade, year, release = version
+            env.aedt_version = f"20{decade}{year}.{release}"
+        else:
+            env.aedt_version = aedt.parent.parent.name
         env.source["aedt_exe"] = "discovered"
+        env.source["aedt_version"] = "discovered"
 
     guard = _find_guard()
     if guard:

@@ -4,6 +4,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from aster import worker
+from aster.config import Environment
 from aster.cases import lens2g4_10g
 
 
@@ -49,8 +50,6 @@ class RecordingGuard:
 
 
 def make_manager(tmp_path, guard):
-    from types import SimpleNamespace
-
     baseline = tmp_path / "reference.aedt"
     baseline.write_bytes(b"immutable baseline")
     args = worker.build_parser().parse_args([
@@ -58,9 +57,53 @@ def make_manager(tmp_path, guard):
         "--approved-builder", "p0_lens_dimensions", "--pid", "123",
         "--project", str(baseline), "--builder-outdir", str(tmp_path / "approved"),
         "--design", "Trunc_10GHz", "--setup", "Setup1", "--sweep", "Sweep_5_18"])
-    manager = worker._manager(args, SimpleNamespace(reference_project=None))
+    manager = worker._manager(args, Environment())
     manager.bridge_factory = lambda pid: guard
     return manager
+
+
+def test_approved_worker_uses_the_configured_guard_interpreter_and_registry(tmp_path, monkeypatch):
+    baseline = tmp_path / "reference.aedt"
+    baseline.touch()
+    guard = tmp_path / "guard"
+    environment = Environment(
+        reference_project=baseline, guard_repo=guard,
+        venv_python=guard / ".venv" / "Scripts" / "python.exe",
+        guard_state_dir=tmp_path / "state", aedt_version="2023.1",
+        aedt_exe=tmp_path / "v231" / "Win64" / "ansysedt.exe",
+    )
+    args = worker.build_parser().parse_args([
+        "--campaign", str(tmp_path), "--approved-builder", "approved", "--pid", "123",
+        "--design", "A", "--setup", "Setup1", "--sweep", "Sweep1",
+    ])
+    launched = {}
+
+    class MockStdio:
+        def __init__(self, **kwargs):
+            launched.update(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *error):
+            launched["closed"] = True
+
+        def connect(self, *, pid):
+            launched["pid"] = pid
+            return {"connected": True}
+
+    monkeypatch.setattr("aster.bridge.StdioBridge", MockStdio)
+    manager = worker._manager(args, environment)
+    try:
+        manager._bridge(manager.pid_provider(), None)
+    finally:
+        manager.close()
+    assert launched["closed"]
+    assert launched["pid"] == 123
+    assert launched["command"] == str(environment.venv_python)
+    assert launched["args"] == ["-B", str(guard / "mcp_server.py")]
+    assert launched["env"]["AEDT_MCP_STATE_DIR"] == str(environment.guard_state_dir)
+    assert launched["env"]["AEDT_VERSION"] == manager.aedt_version == "2023.1"
 
 
 def test_pending_request_survives_restart_and_only_approved_candidate_is_solved(tmp_path):

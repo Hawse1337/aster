@@ -67,6 +67,7 @@ def _manager(args: argparse.Namespace, env: config.Environment) -> RealRunManage
         return RealRunManager(
             campaign_dir=campaign, project_source=Path(project), case_name=args.case,
             **approved_model_options(args),
+            aedt_version=env.aedt_version or None, guard_environment=env,
             solve_budget_s=float(args.solve_budget))
 
     manager = RealRunManager(
@@ -265,6 +266,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.agent:
         return agent_main(args, env)
     handle = open(args.log, "a", encoding="utf-8") if args.log else None
+    manager = None
     try:
         store = JobStore(Path(args.campaign) / "queue.sqlite")
         _log(handle, "worker started: %s, queue %s" % (describe(), store.path))
@@ -296,8 +298,12 @@ def main(argv: list[str] | None = None) -> int:
         _log(handle, "worker finished: %s" % json.dumps(total))
         return 0 if total["failed"] == 0 else 1
     finally:
-        if handle is not None:
-            handle.close()
+        try:
+            if manager is not None:
+                manager.close()
+        finally:
+            if handle is not None:
+                handle.close()
 
 
 if __name__ == "__main__":

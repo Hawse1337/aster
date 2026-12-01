@@ -280,16 +280,15 @@ class OpenedStdioBridge:
     of the calls are forwarded, and `close` exits it.
     """
 
-    def __init__(self, bridge: Any = None):
+    def __init__(self, bridge: Any = None, **stdio_options: Any):
         self._bridge = bridge
+        self._stdio_options = stdio_options
         self._context = None
 
     def _open(self) -> Any:
         if self._bridge is not None:
             return self._bridge
-        from .bridge import StdioBridge
-
-        self._context = StdioBridge()
+        self._context = StdioBridge(**self._stdio_options)
         self._bridge = self._context.__enter__()
         return self._bridge
 

@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -44,7 +45,7 @@ def _doctor(strict: bool = False) -> int:
     from . import config
     from .version import __version__
 
-    env = config.discover()
+    env = config.load()
     rows: list[tuple[str, str, str]] = []  # (level, check, detail)
     errors = 0
     warnings = 0
@@ -71,7 +72,6 @@ def _doctor(strict: bool = False) -> int:
         ("matplotlib", "matplotlib (plot extra)", True),
         ("torch", "torch (acquisition extra)", True),
         ("botorch", "botorch (acquisition extra)", True),
-        ("ansys.aedt.core", "pyaedt (guard venv)", True),
     ):
         found = importlib.util.find_spec(module) is not None
         if found:
@@ -80,6 +80,20 @@ def _doctor(strict: bool = False) -> int:
             add("WARN", label, "not installed (optional)")
         else:
             add("ERROR", label, "missing")
+
+    if env.venv_python and env.venv_python.is_file():
+        try:
+            probe = subprocess.run(
+                [str(env.venv_python), "-c",
+                 "from importlib.metadata import version; print(version('pyaedt'))"],
+                capture_output=True, text=True, check=True, timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            add("WARN", "pyaedt (guard venv)", "could not verify the installed version")
+        else:
+            add("OK", "pyaedt (guard venv)", probe.stdout.strip())
+    else:
+        add("WARN", "pyaedt (guard venv)", "guard interpreter unavailable")
 
     add("OK" if env.aedt_exe and Path(env.aedt_exe).is_file() else "ERROR",
         "aedt_exe", str(env.aedt_exe or "unset"))
