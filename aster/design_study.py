@@ -13,6 +13,8 @@ from statistics import median
 from pathlib import Path
 from types import SimpleNamespace
 
+from .action_feedback import ActionFeedback
+from .feasibility_search import feasibility_progress, feasibility_candidates
 from .band_acceptance import BandAcceptanceSpec, assess_s11_requirement, assess_touchstone_requirement
 from .design_history import is_real_run
 from .farfield import load_coverage_snapshots
@@ -164,11 +166,14 @@ class DesignStudy:
 
     def plan_campaign(self, campaign, **options):
         from .design_history import load_study_history, read_study_reservations
+        if options.get("action_ledger") is None:
+            options["action_ledger"] = Path(campaign) / "study_actions.sqlite"
+            options.setdefault("record_actions", False)
         return self.plan(load_study_history(campaign, self.case), **options,
                          queue_reservations=read_study_reservations(campaign, self.case, self.profile["recipe_id"]))
 
     def plan(self, runs, *, budget_seconds, count=4, seed=0, pending_ids=(), anchor_run_id=None,
-             queue_reservations=()):
+             queue_reservations=(), action_ledger=None, record_actions=True):
         budget = _positive(budget_seconds, "budget_seconds")
         if type(count) is not int or not 1 <= count <= 64:
             raise ValueError("count must be between 1 and 64")
@@ -230,7 +235,7 @@ class DesignStudy:
             if row.get("status") == "COMPLETED":
                 report = self._assess(row)
                 reports.append(report)
-                row = {**row, "metrics": report["metrics"]}
+                row = {**row, "_recorded_constraint_metrics": row.get("metrics") or {}, "metrics": report["metrics"]}
             compatible.append(row)
 
         def objective_vector(report, field="metrics"):
@@ -246,10 +251,20 @@ class DesignStudy:
         nominal_front = front(feasible)
         ranked = sorted(reports, key=lambda r: (r["run_id"] in nominal_front, r["base_pass"],
                                                  objective_vector(r), r["run_id"]), reverse=True)
+        progress = feasibility_progress(reports, self.constraints, compatible)
+        if not nominal_front and progress["repair_run_ids"]:
+            order = {rid: i for i, rid in enumerate(progress["repair_run_ids"])}
+            ranked.sort(key=lambda r: order.get(r["run_id"], len(order)))
         if anchor_run_id is not None:
             if not any(r["run_id"] == anchor_run_id for r in ranked):
                 raise ValueError("anchor_run_id must identify a compatible measured design")
             ranked.sort(key=lambda r: r["run_id"] != anchor_run_id)
+        learning_case = SimpleNamespace(case_id=self.case.case_id, family=self.case.family,
+            objectives=self.objectives, constraints=self.constraints + [_Margin("case_evidence_margin")])
+        feedback = ActionFeedback(action_ledger, self.identity, builder_hash, record=record_actions)
+        feedback.reconcile(compatible, reports, learning_case)
+        pending_ids.update(o["action_id"] for o in feedback.outcomes
+                           if o["kind"] in {"frequency", "coverage"} and o["observed_value"] == 1)
         from .action_cost import fit_action_scorer
         from .surrogate.feasibility import fit_feasibility
         scorer = fit_action_scorer(compatible, self.space, case_id=self.case.case_id,
@@ -283,22 +298,29 @@ class DesignStudy:
             probability = classifier.predict(clean) if kind == "geometry" else None
             # Preserve a positive exploration share even if observed neighbours were all infeasible.
             feasibility_weight = (1. + probability)/2. if probability is not None else 1.
-            offers.append({"id": action_id(kind, clean, frequency, run_id, repeat_slot),
+            forecast = feedback.forecast(kind)
+            offers.append({"forecast": forecast, "id": action_id(kind, clean, frequency, run_id, repeat_slot),
                            "kind": kind, "params": clean, "run_id": run_id,
                            "frequency_ghz": frequency, "reason": reason, "detail": detail,
                            "estimated_seconds": estimate["estimated_seconds"], "estimate": estimate,
                            "feasibility_probability": probability,
-                           "priority": value*self.weights.get(kind, 1.)*estimate["success_factor"]*feasibility_weight})
+                           "priority": value*self.weights.get(kind, 1.)*estimate["success_factor"]*feasibility_weight*forecast["priority_factor"]})
 
-        learning_case = SimpleNamespace(case_id=self.case.case_id, family=self.case.family,
-            objectives=self.objectives, constraints=self.constraints + [_Margin("case_evidence_margin")])
         base = ranked[0]["params"] if ranked else self.space.default()
         bounds = [(0, len(p.choices)-1) if p.kind == "choice" else (p.low, p.high) for p in self.specs]
-        geometry = recommend_from_runs(compatible + pending_queue, names=self.names, bounds=bounds, parameter_specs=self.specs,
-            case=learning_case, count=count, seed=seed, defaults=base, validator=available_geometry,
-            geometry_estimator=lambda p: scorer.estimate("geometry", p))
-        for item in geometry["recommendations"]:
-            offer("geometry", item["params"], 1., geometry["method"])
+        if not nominal_front and progress["repair_run_ids"]:
+            proposals = feasibility_candidates(self.space, reports, progress, count=count, seed=seed,
+                validator=available_geometry, anchor_run_id=anchor_run_id)
+            geometry = {"method": "feasibility_first", "trained_on": 0}
+            for item in proposals:
+                offer("geometry", item["params"], 1., item["reason"],
+                      detail={"search_role": item["role"], "anchor_run_id": item.get("anchor_run_id")})
+        else:
+            geometry = recommend_from_runs(compatible + pending_queue, names=self.names, bounds=bounds, parameter_specs=self.specs,
+                case=learning_case, count=count, seed=seed, defaults=base, validator=available_geometry,
+                geometry_estimator=lambda p: scorer.estimate("geometry", p))
+            for item in geometry["recommendations"]:
+                offer("geometry", item["params"], 1., geometry["method"])
         diagnostics = []
         for rank, row in enumerate(ranked):
             params, rid = row["params"], row["run_id"]
@@ -351,7 +373,7 @@ class DesignStudy:
                                             for (sx,sy), v in corners.items())
             interaction = {"anchor_run_id": ranked[0]["run_id"], "parameters": [x,y],
                            "measured_corners": sum(bool(v) for v in corners.values()), "contrasts": contrasts}
-        # Explainable configurable priority per estimated second, not a calibrated utility.
+        # Application weights and measured action utility share one time budget.
         missing_cost = sorted({a["kind"] for a in offers if not a["estimated_seconds"]})
         eligible = [a for a in offers if a["estimated_seconds"] and a["id"] not in pending_ids]
         for a in eligible:
@@ -366,6 +388,21 @@ class DesignStudy:
             total += a["estimated_seconds"]
             if len(selected) == count:
                 break
+        # Keep the exploitation/exploration split within geometry slots only.
+        if geometry["method"] == "feasibility_first":
+            def role(a):
+                return (a["detail"] or {}).get("search_role") if a["kind"] == "geometry" else None
+            geometry_slots = [i for i, a in enumerate(selected) if role(a)]
+            roles = {role(selected[i]) for i in geometry_slots}
+            if len(geometry_slots) >= 2 and len(roles) == 1:
+                i = geometry_slots[-1]
+                available = budget - total + selected[i]["estimated_seconds"]
+                replacement = next((a for a in eligible if role(a) and role(a) not in roles
+                                    and a["id"] not in selected_ids and a["estimated_seconds"] <= available), None)
+                if replacement is not None:
+                    total += replacement["estimated_seconds"] - selected[i]["estimated_seconds"]
+                    selected[i] = replacement
+        feedback.save(selected, reports)
         robust_rows = [r for r in diagnostics if r["complete"] and r["scenario_pass_fraction"] == 1
                        and any(f["run_id"] == r["run_id"] for f in feasible)]
         return {"profile_id": self.profile["profile_id"], "revision": self.profile["revision"], "builder_sha256": builder_hash,
@@ -378,7 +415,8 @@ class DesignStudy:
                 "missing_cost_estimates": missing_cost, "geometry_rejections": rejected,
                 "selection_policy": "priority_per_estimated_second",
                 "offered_actions": len(offers), "remaining_estimated_seconds": budget - total,
-                "interaction": interaction, "feasibility_validation": classifier.diagnostics}
+                "interaction": interaction, "feasibility_validation": classifier.diagnostics,
+                "feasibility_progress": progress, "action_outcomes": feedback.outcomes}
 
 
 def cli(parser):
@@ -392,6 +430,8 @@ def cli(parser):
     parser.add_argument("--count", default=4, type=int)
     parser.add_argument("--seed", default=0, type=int)
     parser.add_argument("--anchor-run")
+    parser.add_argument("--action-ledger", type=Path,
+                        help="record selected proposals and reconcile measured action IDs on later calls (SQLite)")
     parser.add_argument("--output", type=Path)
 
 
@@ -403,7 +443,7 @@ def run_cli(args):
     if args.output and (args.output.suffix.lower() != ".json" or args.output.exists() or not args.output.parent.is_dir()):
         raise ValueError("output must be a new .json file in an existing directory")
     options = dict(budget_seconds=args.budget_seconds, count=args.count, seed=args.seed,
-                   anchor_run_id=args.anchor_run)
+                   anchor_run_id=args.anchor_run, action_ledger=args.action_ledger)
     if args.history:
         if args.enqueue_geometry:
             raise ValueError("enqueue requires a real local campaign")
@@ -420,6 +460,8 @@ def run_cli(args):
     else:
         if not args.campaign.is_dir():
             raise ValueError("campaign directory does not exist")
+        if args.enqueue_geometry:
+            options["record_actions"] = True
         result = study.plan_campaign(args.campaign, **options)
     if args.enqueue_geometry:
         from .study_queue import enqueue_geometry_actions

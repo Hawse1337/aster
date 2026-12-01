@@ -17,6 +17,7 @@ This module implements the same idea for our two objectives, without copying the
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Iterable, Sequence
 
 import numpy as np
@@ -175,8 +176,8 @@ def hypervolume_progress(runs: Iterable[dict[str, Any]],
     """Cumulative and per-run hypervolume after each measured run, oldest first.
 
     ``cumulative`` is the hypervolume of everything measured up to and including that run - a
-    non-decreasing curve that makes a stalled campaign obvious. ``generation`` is the hypervolume
-    that run alone adds (0 when it is dominated), comparable to yadof's lower band.
+    non-decreasing curve. ``generation`` is a compatibility alias for per-run marginal_hv.
+    The attempt timeline also includes failed and infeasible terminal runs.
     """
     runs = list(runs)
     directions = ["maximize"] * len(keys)
@@ -189,12 +190,18 @@ def hypervolume_progress(runs: Iterable[dict[str, Any]],
         normalisation = Normalisation(tuple(normalisation.ideal), tuple(normalisation.worst), bounded=False)
         if len(normalisation.ideal) != len(keys):
             raise ValueError("normalisation must match every case objective")
+    from .design_history import is_real_run
+
     rows: list[dict[str, Any]] = []
+    eligible_runs = []
+    attempts: list[dict[str, Any]] = []
     excluded = {"case": 0, "contract": 0, "constraints": 0, "missing_objectives": 0}
     for run in runs:
-        if str(run.get("status") or "").upper() != "COMPLETED":
+        status = str(run.get("status") or "").upper()
+        if status not in {"COMPLETED", "FAILED", "MODEL_FAILED", "CANCELLED", "TIMEOUT",
+                          "TIMED_OUT", "STALLED", "BUDGET_EXCEEDED", "SOLVE_FAILED"}:
             continue
-        if str(run.get("source") or "").upper() == "PREDICTED":
+        if not is_real_run(run):
             excluded["contract"] += 1
             continue
         if contract is not None:
@@ -209,8 +216,29 @@ def hypervolume_progress(runs: Iterable[dict[str, Any]],
                 excluded["case"] += 1
                 continue
         metrics = run.get("metrics") or {}
-        if case is not None and not _case_feasible(metrics, case):
+        at, basis = _event_time(run)
+        attempt = {"run_id": str(run.get("run_id")), "at": at, "time_basis": basis,
+                   "outcome": status.lower(), "error_code": run.get("error_code")}
+        attempts.append(attempt)
+        if status != "COMPLETED":
+            continue
+        rejected = bool(run.get("invalid"))
+        if case is not None and hasattr(case, "to_spec"):
+            from .pareto import archive_from_runs
+            # The guard may return metric IDs with per-band pass flags. Use the
+            # same evidence as the exported front before assigning any HV credit.
+            archive = archive_from_runs(case, [{**run, "case": case.case_id}])
+            entry = next(iter(archive.entries.values()), None)
+            metrics = entry.metrics if entry else {}
+            if entry and all(metrics.get(key) is not None for key in keys):
+                rejected = rejected or not entry.feasible
+        if case is not None and (rejected or not _case_feasible(metrics, case)):
             excluded["constraints"] += 1
+            from .learning_contract import constraint_values
+            violations = constraint_values(metrics, case)
+            attempt["outcome"] = "missing_constraints" if violations is None else "infeasible"
+            if violations is not None and any(v > 0 for v in violations):
+                attempt["constraint_violation"] = sum(max(0., v) for v in violations)
             continue
         try:
             values = [(-1 if direction == "maximize" else 1) * float(metrics[key])
@@ -219,17 +247,25 @@ def hypervolume_progress(runs: Iterable[dict[str, Any]],
                 raise ValueError("nonfinite objective")
         except (KeyError, TypeError, ValueError):
             excluded["missing_objectives"] += 1
+            attempt["outcome"] = "missing_objectives"
             continue
+        eligible_runs.append(run)
         rows.append({
             "run_id": str(run.get("run_id")),
-            "at": str(run.get("started_utc") or run.get("created_utc") or ""),
+            "at": at,
+            "attempt": attempt,
             "values": values,
             "params": dict(run.get("params") or {}),
         })
     rows.sort(key=lambda row: row["at"])
-    normalisation = normalisation or normalisation_from_runs(runs, keys)
+    attempts.sort(key=lambda row: row["at"])
+    meta = {"schema_version": 2, "generation_basis": "marginal_feasible_hypervolume",
+            "attempts": attempts, "marginal_hv": []}
+    normalisation = normalisation or normalisation_from_runs(eligible_runs, keys)
     if not rows:
-        return {"normalisation": normalisation.to_dict(), "reference": list(reference),
+        for attempt in attempts:
+            attempt.update(cumulative_hv=0., marginal_hv=0.)
+        return {**meta, "normalisation": normalisation.to_dict(), "reference": list(reference),
                 "points": [], "cumulative": [], "generation": [], "best": 0.0,
                 "keys": list(keys), "directions": directions, "excluded": excluded,
                 "available": True, "status": "no_feasible_data" if case is not None else "empty"}
@@ -241,14 +277,21 @@ def hypervolume_progress(runs: Iterable[dict[str, Any]],
         try:
             total = _volume(np.asarray(scaled[: index + 1]), reference)
         except ImportError:
-            return {"available": False, "status": "backend_unavailable",
+            return {**meta, "available": False, "status": "backend_unavailable",
                     "detail": "More than two objectives require the optimizer extra (pymoo)",
                     "keys": list(keys), "directions": directions, "excluded": excluded,
                     "normalisation": normalisation.to_dict(), "reference": list(reference),
                     "points": [], "cumulative": [], "generation": [], "best": None}
         cumulative.append(round(total, 6))
         generation.append(round(max(0.0, total - previous), 6))
+        rows[index]["attempt"].update(outcome="eligible", cumulative_hv=cumulative[-1],
+                                       marginal_hv=generation[-1])
+    running = 0.
+    for attempt in attempts:
+        running = attempt.setdefault("cumulative_hv", running)
+        attempt.setdefault("marginal_hv", 0.)
     return {
+        **meta, "marginal_hv": generation,
         "normalisation": normalisation.to_dict(),
         "reference": list(reference),
         "points": [{"run_id": row["run_id"], "at": row["at"],
@@ -261,5 +304,20 @@ def hypervolume_progress(runs: Iterable[dict[str, Any]],
         "keys": list(keys), "directions": directions, "excluded": excluded,
         "available": True, "status": "available", "generation_basis": "marginal_feasible_hypervolume",
     }
+
+
+def _event_time(run: dict[str, Any]) -> tuple[str, str]:
+    for field in ("completed_utc", "finished_utc", "ended_utc", "updated_utc", "started_utc", "created_utc"):
+        raw = run.get(field)
+        if raw:
+            stamp = str(raw)
+            try:
+                parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                if parsed.tzinfo is not None:
+                    stamp = parsed.astimezone(timezone.utc).isoformat(timespec="microseconds")
+            except ValueError:
+                pass  # Preserve the stable ordering of legacy archives.
+            return stamp, field
+    return "", "archive_order"
 
 

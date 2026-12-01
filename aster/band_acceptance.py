@@ -453,6 +453,7 @@ def assess_s11_requirement(points: Iterable[Any], spec: BandAcceptanceSpec, *, s
             "worst_margin_db": margin, "worst_guarded_margin_db": guarded_margin,
             "measured_pass": verdict == "SAMPLED_PASS", "verdict": verdict,
             "coverage_complete": coverage, "search_coverage_complete": domain_complete,
+            "supported_frequencies_ghz": support,
             "continuous_band_proven": False, "contract_compatible": fixed["contract_compatible"],
             "config": fixed["config"], "suggestions": proposals}
 

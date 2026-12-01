@@ -121,6 +121,8 @@ def main(argv: list[str] | None = None) -> int:
 
     from .design_study import cli as study_arguments
     study_arguments(sub.add_parser("design-study", help="plan budgeted measurements for a versioned design profile"))
+    from .strategy_comparison import cli as comparison_arguments
+    comparison_arguments(sub.add_parser("compare-strategies", help="compare search policies under equal budgets"))
 
     doctor = sub.add_parser("doctor", help="check the environment needed for real runs")
     doctor.add_argument("--strict", action="store_true", help="exit non-zero on errors")
@@ -157,6 +159,12 @@ def main(argv: list[str] | None = None) -> int:
         return dry_demo(args.samples)
     if args.command == "design-study":
         from .design_study import run_cli
+        try:
+            return run_cli(args)
+        except (ImportError, KeyError, ValueError, TypeError, OSError) as exc:
+            parser.exit(2, f"{exc}\n")
+    if args.command == "compare-strategies":
+        from .strategy_comparison import run_cli
         try:
             return run_cli(args)
         except (ImportError, KeyError, ValueError, TypeError, OSError) as exc:
