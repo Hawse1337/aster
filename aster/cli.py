@@ -137,7 +137,7 @@ def main(argv: list[str] | None = None) -> int:
     from .strategy_comparison import cli as comparison_arguments
     comparison_arguments(sub.add_parser("compare-strategies", help="compare search policies under equal budgets"))
 
-    from . import material_calibration, network_cascade, pattern_study
+    from . import material_calibration, network_cascade, pattern_study, physics_contract
     for name, module, help_text in (
         ("pattern-study", pattern_study, "score measured multi-frequency patterns and compare a baseline"),
         ("cascade", network_cascade, "cascade a two-port fixture and a one-port antenna"),
@@ -146,6 +146,13 @@ def main(argv: list[str] | None = None) -> int:
         command = sub.add_parser(name, help=help_text)
         module.cli(command)
         command.set_defaults(run_command=module.run_cli)
+
+    physics = sub.add_parser(
+        "physics",
+        help="pre-register physical mechanisms/predictions and audit S11 against them",
+    )
+    physics_contract.cli_init(physics)
+    physics.set_defaults(run_command=physics_contract.cli_run)
 
     doctor = sub.add_parser("doctor", help="check the environment needed for real runs")
     doctor.add_argument("--strict", action="store_true", help="exit non-zero on errors")

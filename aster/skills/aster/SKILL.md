@@ -26,6 +26,37 @@ Copy-Item -Recurse skills\aster "$env:USERPROFILE\.dsh\skills\aster"
 For another agent platform, keep the same layout: `SKILL.md` with YAML front matter (`name`,
 `description`), a `references/` folder and a `scripts/` folder; point the agent at this directory.
 
+## Physics pre-registration gate
+
+Before any real builder/solve, write a physics contract next to the run output
+(or its campaign parent):
+
+```text
+<outdir>/physics_contract.json
+<outdir>/../physics_contract.json
+```
+
+Start from a template:
+
+```powershell
+aster physics template --case-id <case> --band 24 32 --out <outdir>\physics_contract.json
+```
+
+Then fill the project-specific mechanisms, predictions, invariants and
+falsification tests (textbook calculators are available in
+`aster.physics_contract`: coax/bicone impedance, lambda, Bragg notch, aperture
+gain bound). Validate with:
+
+```powershell
+aster physics validate <outdir>\physics_contract.json
+```
+
+The local guard can require this contract for selected builders. If it is
+missing or incomplete, `run_approved_builder` refuses with
+`status=physics_contract_required` before launching AEDT.
+
+A contract is a pre-registration, not a post-hoc explanation: predictions must
+be written before the solve and compared with the real artifact afterwards.
 ## When to use it
 
 - Define a parameter space, objectives and constraints for a parameterized antenna design.
