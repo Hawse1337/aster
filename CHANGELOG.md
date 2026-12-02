@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.56.0 — 2026-12-02
+
+- Added `aster.physics_contract`: generic pre-registration contract with
+  mechanisms, predictions, invariants and falsification tests, plus
+  coax/bicone impedance, wavelength, Bragg and aperture calculators.
+- Added `aster physics template|validate|audit` for pre-registration and
+  prediction-vs-measurement checks.
+- Added antenna study tools: feasibility search, strategy comparison, action
+  feedback, pattern studies, material calibration, network cascade, follow-ups.
+- Fixed `aster doctor` crashing when optional PyAEDT is absent; it now reports
+  a WARN instead of `ModuleNotFoundError`.
+- Offline suite: 968 passed, 17 skipped, 102 subtests.
+
+
 ## 1.55.1 — 2026-11-27
 
 - Fixed the version reported by the installed package: `aster/version.py` and
