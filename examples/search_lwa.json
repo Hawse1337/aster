@@ -1,0 +1,15 @@
+{
+  "case_id": "lwa",
+  "strategy": {"screening": "mome", "optimizer": "moead", "verification": "full_model"},
+  "budget": {"screening_candidates": 12, "optimizer_evaluations": 20, "full_model_runs": 2},
+  "screening_options": {"batch_size": 4, "pool_size": 128, "promotion_count": 4},
+  "design_space": {
+    "parameters": {"a2": {"low": "0.5 - h_mm - a1", "high": "p_mm - h_mm - a1"}},
+    "derived": {"aperture_length_mm": "p_mm * n_units", "end_height_delta_mm": "a1 + a2"},
+    "features": {
+      "aperture_length_mm": {"range": [48, 640], "bins": [180, 360]},
+      "end_height_delta_mm": {"range": [-3, 3], "bins": [-0.1, 0.1]}
+    },
+    "anchors": [{"a1": 0, "a2": 0}, {"a1": 0.5, "a2": 0}, {"a1": -0.5, "a2": 0}]
+  }
+}

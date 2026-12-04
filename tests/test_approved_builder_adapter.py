@@ -6,6 +6,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from aster.approved_builder import ApprovedBuilderConfig, run_approved_campaign
 from aster.core import CaseSpec, Constraint, FamilySpec, Objective, ParamSpace, ParamSpec
 from aster.optimization_gate import campaign_gate
@@ -94,6 +96,8 @@ def test_approved_builder_preserves_nested_saved_path(tmp_path: Path):
             return {
                 "artifacts": [str(touchstone)],
                 "run_id": "fake-run",
+                "script_sha256": "a" * 64,
+                "project_sha256": "b" * 64,
                 "result": {"saved": str(saved)},
             }
 
@@ -113,6 +117,31 @@ def test_approved_builder_preserves_nested_saved_path(tmp_path: Path):
         SimpleNamespace(candidate_id="c1", params={"x": 5.0})
     )
     assert evaluation.origin["guard_result"]["saved"] == str(saved)
+    assert evaluation.origin["guard_result"]["script_sha256"] == "a" * 64
+    assert evaluation.origin["guard_result"]["project_sha256"] == "b" * 64
+
+
+def test_builder_parameter_map_rejects_duplicate_targets_before_submission(tmp_path: Path):
+    from aster.approved_builder import ApprovedBuilderExecutor
+
+    project = tmp_path / "base.aedt"
+    project.write_text("{}", encoding="utf-8")
+    case = _case(project)
+    case.family.param_space = ParamSpace([
+        ParamSpec(name="x", unit="mm", low=0, high=10, default=5),
+        ParamSpec(name="y", unit="mm", low=0, high=10, default=5),
+    ])
+    config = ApprovedBuilderConfig(
+        campaign_id="campaign-map",
+        campaign_dir=str(tmp_path / "campaign"),
+        builder_id="p0_model",
+        project_path=str(project),
+        outdir_root=str(tmp_path / "runs"),
+        port=12345,
+        param_map={"x": "y"},
+    )
+    with pytest.raises(ValueError, match="same Builder input"):
+        ApprovedBuilderExecutor(case, config, bridge=_FakeBridge())
 
 
 class _RecordingExecutor:

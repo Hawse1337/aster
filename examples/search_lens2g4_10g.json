@@ -1,0 +1,15 @@
+{
+  "case_id": "lens2g4_10g",
+  "strategy": {"screening": "stratified_maximin", "optimizer": "auto", "verification": "full_model"},
+  "budget": {"screening_candidates": 10, "optimizer_evaluations": 20, "full_model_runs": 2},
+  "screening_options": {"pool_size": 160, "promotion_count": 4},
+  "search_options": {"evaluation_cost": "expensive", "batch_size": 2},
+  "design_space": {
+    "derived": {"outer_height_drop_mm": "H_KNEE - H_RIM"},
+    "features": {
+      "outer_height_drop_mm": {"range": [3.44, 6.85], "bins": [4.5, 5.8]},
+      "R_KNEE": {"range": [18, 24], "bins": [20, 22]}
+    },
+    "anchors": [{"H_RIM": 0.15}, {"H_RIM": 0.3}, {"H_RIM": 1.56}]
+  }
+}

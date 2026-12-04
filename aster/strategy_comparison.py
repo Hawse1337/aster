@@ -20,8 +20,10 @@ from .core import Candidate, CaseSpec, Constraint, ParamSpace, ParamSpec, latin_
 from .design_history import is_real_run
 from .metrics import Normalisation, _volume, normalisation_from_case
 from .optimize import Evaluation, evaluate_constraints, pareto_archive, requirement_value
+from .optimizer.portfolio import PORTFOLIO_METHODS
 
 ARMS = ("nsga2", "bayesian")
+CHALLENGERS = {"bayesian"} | PORTFOLIO_METHODS
 SOURCES = ("MEASURED", "ANALYTIC")
 
 
@@ -47,6 +49,9 @@ def _check_source(source, row):
         if row.get("status") == "COMPLETED" and (
                 not isinstance(row.get("run_id"), str) or not row["run_id"].strip()):
             raise ValueError("completed measurement requires its run ID")
+    elif (origin.get("is_prediction") or str(origin.get("source", "ANALYTIC")).upper() != "ANALYTIC"
+          or str(origin.get("mode", "")).lower() == "real"):
+        raise ValueError("analytic attempt has conflicting evidence provenance")
 
 
 def _positive(value, name):
@@ -109,7 +114,8 @@ class _Arm:
         scores = _scores(self.case, e, self.norm)
         feasible, violations, total = evaluate_constraints(e.metrics, self.case)
         eligible = bool(on_time and scores is not None and e.status == "COMPLETED" and e.feasible and feasible)
-        row = {"stage": stage, "method": self.method, "candidate_id": e.candidate_id,
+        proposal = candidate.origin.get("search_proposal", self.method) if stage == "search" else self.method
+        row = {"stage": stage, "method": proposal, "candidate_id": e.candidate_id,
                "params": dict(e.params), "run_id": e.run_id, "status": e.status, "source": self.source,
                "origin": origin, "seconds": seconds, "end_seconds": self.spent, "within_allocation": on_time,
                "metrics": {k: v if v is not None and math.isfinite(v) else None for k, v in e.metrics.items()},
@@ -121,6 +127,8 @@ class _Arm:
             result = replace(e, metrics={}, feasible=False, total_violation=1e3, status="INELIGIBLE")
         else:
             result = replace(e, feasible=eligible, violations=violations, total_violation=total)
+        if self.source == "ANALYTIC":
+            result = replace(result, origin={**result.origin, "source":"ANALYTIC"})
         if stage != "verification":
             self.cache[e.candidate_id] = result
         return result
@@ -130,11 +138,21 @@ class _TimeLimit(Exception):
     pass
 
 
-def _bayes(arm, seed, batch, max_attempts, method):
+def _common_points(case, domain, count, seed):
+    if domain is None:
+        return latin_hypercube(case.family.param_space, count, seed=seed)
+    from .coverage_search import plan_screen
+    points, _ = plan_screen(domain, count, seed)
+    return points
+
+
+def _bayes(arm, seed, batch, max_attempts, method, domain=None):
     from .surrogate.backends import select_batch
 
     case = arm.case
     space = case.family.param_space
+    encode = domain.to_unit if domain is not None else space.to_vector
+    decode = domain.sample if domain is not None else space.from_vector
     for iteration in range(max_attempts):
         if arm.spent >= arm.limit or len(arm.cache) >= max_attempts:
             break
@@ -145,15 +163,19 @@ def _bayes(arm, seed, batch, max_attempts, method):
         points = []
         arm.method = "lhs_cold_start"
         if len(rows) >= 2:
-            x = [space.to_vector(e.params) for e in rows]
+            x = [encode(e.params) for e in rows]
             training_ids = {e.candidate_id for e in rows}
-            excluded = [space.to_vector(e.params) for e in arm.cache.values() if e.candidate_id not in training_ids]
+            excluded = [encode(e.params) for e in arm.cache.values() if e.candidate_id not in training_ids]
             result = select_batch(x, [_scores(case, e, arm.norm) for e in rows],
                                   [(0., 1.)] * len(space), count=batch, method=method, seed=seed + iteration,
                                   reference_point=[1.] * len(case.objectives),
                                   constraint_obs=[_signed_constraints(case, e) for e in rows],
                                   pending_X=excluded or None)
-            points = [space.from_vector(z) for z in result.points]
+            for vector in result.points:
+                try:
+                    points.append(decode(vector))
+                except ValueError:
+                    continue
             arm.method = result.method
         admitted = 0
         for params in points:
@@ -166,7 +188,8 @@ def _bayes(arm, seed, batch, max_attempts, method):
         if points:
             arm.method = "lhs_duplicate_recovery"
         before = len(arm.cache)
-        for params in latin_hypercube(space, max(12, batch * 4), seed=seed + 1 + iteration):
+        for params in _common_points(case, domain, max(len(domain.anchors) if domain else 0, 12, batch*4),
+                                     seed+1+iteration):
             c = case.make_candidate(params)
             if c.candidate_id not in arm.cache:
                 arm.take(c, "search")
@@ -178,7 +201,7 @@ def _bayes(arm, seed, batch, max_attempts, method):
 
 def run_paired_comparison(case: CaseSpec, evaluate, *, seconds, reserve_seconds, contract_id,
                           source, seed=17, screening=4, batch=2, max_attempts=100,
-                          bayes_method="auto"):
+                          bayes_method="auto", challenger="bayesian", search_options=None, design_space=None):
     """Run the same case and cost contract in both arms. No AEDT is opened here.
 
     evaluate(arm, stage, candidate, remaining_stage_seconds) -> Attempt. The
@@ -187,25 +210,40 @@ def run_paired_comparison(case: CaseSpec, evaluate, *, seconds, reserve_seconds,
     result is charged in full and excluded from the timed score.
     """
     from .optimizer.nsga2 import run_nsga2
+    from .optimizer.portfolio import run_portfolio, validate_portfolio
+    from .search_space import SearchSpace
 
     case.validate()
+    if challenger not in CHALLENGERS:
+        raise ValueError(f"challenger must be one of {sorted(CHALLENGERS)}")
+    if challenger == "bayesian" and search_options:
+        raise ValueError("legacy bayesian arm takes bayes_method; portfolio search_options apply to named challengers")
     seconds, reserve = _positive(seconds, "seconds"), _positive(reserve_seconds, "reserve_seconds")
     if (reserve >= seconds or source not in SOURCES or not isinstance(contract_id, str) or not contract_id.strip()
             or screening < 2 or batch < 1 or max_attempts <= screening or not case.objectives):
         raise ValueError("invalid comparison contract, budget or screening/batch size")
+    policy = dict(search_options or {})
+    if challenger != "bayesian":
+        if "batch_size" in policy and policy["batch_size"] != batch:
+            raise ValueError("challenger batch_size must match the comparison batch")
+        policy["batch_size"] = batch
+        validate_portfolio(case, challenger, policy)
     norm = normalisation_from_case(case, [o.kind for o in case.objectives])
     norm.bounded = False
     search_limit = seconds - reserve
+    domain = SearchSpace(case.family.param_space, design_space) if design_space is not None else None
     shared = _Arm("shared", case, evaluate, norm, source, search_limit, max_attempts)
+    if domain is not None:
+        shared.method = "stratified_maximin"
     try:
-        for params in latin_hypercube(case.family.param_space, screening, seed=seed):
+        for params in _common_points(case, domain, screening, seed):
             candidate = case.make_candidate(params)
             if candidate.candidate_id not in shared.cache:
                 shared.take(candidate, "screening")
     except _TimeLimit:
         pass
     arms = {}
-    for name in ARMS:
+    for name in ("nsga2", challenger):
         arm = _Arm(name, case, evaluate, norm, source, search_limit, max_attempts)
         arm.events, arm.cache, arm.spent = deepcopy(shared.events), shared.cache.copy(), shared.spent
         try:
@@ -214,9 +252,15 @@ def run_paired_comparison(case: CaseSpec, evaluate, *, seconds, reserve_seconds,
                 # Reuse the common measurements if NSGA re-requests an LHS seed.
                 run_nsga2(case, arm, seed=seed, pop_size=max(4, batch * 2),
                           generations=max_attempts, budget=max_attempts,
-                          initial_params=[e.params for e in shared.cache.values()])
+                          initial_params=[e.params for e in shared.cache.values()], space=domain)
+            elif arm.spent < search_limit and name == "bayesian":
+                _bayes(arm, seed, batch, max_attempts, bayes_method, domain)
             elif arm.spent < search_limit:
-                _bayes(arm, seed, batch, max_attempts, bayes_method)
+                arm.method = name
+                run_portfolio(case, arm, method=name, budget=max_attempts-len(shared.cache),
+                              generations=max_attempts, pop_size=max(4, batch*2), seed=seed,
+                              initial_entries=shared.cache.values(), observation_source=source, options=policy,
+                              space=domain)
         except _TimeLimit:
             pass
         arm.limit = min(seconds, arm.spent + reserve)
@@ -237,8 +281,14 @@ def run_paired_comparison(case: CaseSpec, evaluate, *, seconds, reserve_seconds,
                 "parameters": [asdict(p) for p in case.family.param_space], "objectives": [asdict(o) for o in case.objectives],
                 "constraints": [asdict(c) for c in case.constraints], "contract_id": contract_id,
                 "source": source, "seconds": seconds, "reserve_seconds": reserve, "seed": seed, "batch": batch,
-                "screening": screening, "max_attempts": max_attempts, "bayes_method": bayes_method,
+                "screening": screening, "max_attempts": max_attempts, "challenger": challenger,
                 "scale": norm.to_dict(), "reference": [1.] * len(case.objectives)}
+    if challenger == "bayesian":
+        contract["bayes_method"] = bayes_method
+    else:
+        contract["search_options"] = policy
+    if design_space is not None:
+        contract["design_space"] = deepcopy(design_space)
     ledger = {"schema": "paired-solver-budget-v1", "contract": contract, "arms": arms}
     return {**ledger, "comparison": summarize(ledger)}
 
@@ -248,7 +298,9 @@ def summarize(ledger, checkpoints=None):
     Only observations from those arms are used. This report does not infer
     unmeasured alternatives from other campaigns.
     """
-    if ledger.get("schema") != "paired-solver-budget-v1" or set(ledger["arms"]) != set(ARMS):
+    challenger = ledger.get("contract", {}).get("challenger", "bayesian")
+    if (ledger.get("schema") != "paired-solver-budget-v1" or challenger not in CHALLENGERS
+            or set(ledger["arms"]) != {"nsga2",challenger}):
         raise ValueError("expected a paired comparison ledger")
     spec = ledger["contract"]
     budget = _positive(spec["seconds"], "seconds")
@@ -262,6 +314,11 @@ def summarize(ledger, checkpoints=None):
         raise ValueError("checkpoints must lie inside the budget")
     ref = spec["reference"]
     space = ParamSpace([ParamSpec(**p) for p in spec["parameters"]])
+    if "design_space" in spec:
+        from .search_space import SearchSpace
+        validate = SearchSpace(space, spec["design_space"]).canonical
+    else:
+        validate = space.validate
     constraints = [Constraint(**c) for c in spec["constraints"]]
     norm = Normalisation(**spec["scale"], bounded=False)
     if (len(ref) != len(spec["objectives"]) or len(norm.ideal) != len(ref)
@@ -295,7 +352,8 @@ def summarize(ledger, checkpoints=None):
                     or row["within_allocation"] != (elapsed <= phase_limit + 1.e-9)):
                 raise ValueError("inconsistent completion time or deadline")
             rid, cid = row["run_id"], row["candidate_id"]
-            if cid != Candidate(spec["family"], space.validate(row["params"])).candidate_id:
+            checked = validate(row["params"])
+            if row["params"] != checked or cid != Candidate(spec["family"], checked).candidate_id:
                 raise ValueError("recorded parameters do not match candidate identity")
             if rid and (rid in observed_ids or (order and rid in used_ids)):
                 raise ValueError("measurement run ID reused across independent attempts")
@@ -349,7 +407,7 @@ def summarize(ledger, checkpoints=None):
             "shared_screening_charged_to_each_arm": True, "arms": reports}
 
 
-def _demo(seconds, reserve, seed):
+def _demo(seconds, reserve, seed, challenger="bayesian"):
     from .core import Constraint, FamilySpec, Objective, ParamSpace, ParamSpec
 
     space = ParamSpace([ParamSpec("u", "", 0., 1., .5, integer_step=.001),
@@ -372,7 +430,8 @@ def _demo(seconds, reserve, seed):
         return Attempt(entry, min(cap, cost), "ANALYTIC", verify and ok and status == "COMPLETED")
 
     return run_paired_comparison(case, evaluate, seconds=seconds, reserve_seconds=reserve, seed=seed,
-                                 contract_id="analytic-v1", source="ANALYTIC", bayes_method="diverse_ei")
+                                 contract_id="analytic-v1", source="ANALYTIC", bayes_method="diverse_ei",
+                                 challenger=challenger)
 
 
 def cli(parser: argparse.ArgumentParser):
@@ -382,12 +441,20 @@ def cli(parser: argparse.ArgumentParser):
     parser.add_argument("--seconds", type=float, default=18.)
     parser.add_argument("--reserve-seconds", type=float, default=4.)
     parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument("--challenger", choices=sorted(CHALLENGERS),
+                        help="policy to compare against NSGA-II in the analytic demo")
     parser.add_argument("--output", type=Path, help="write full JSON (demo) or checkpoint summary (report)")
 
 
 def run_cli(args):
-    result = (_demo(args.seconds, args.reserve_seconds, args.seed) if args.demo else
-              summarize(json.loads(args.report.read_text(encoding="utf-8"))))
+    challenger = getattr(args, "challenger", None)
+    if args.report and challenger is not None:
+        raise ValueError("report uses the strategy names recorded in the comparison")
+    try:
+        result = (_demo(args.seconds, args.reserve_seconds, args.seed, challenger or "bayesian") if args.demo else
+                  summarize(json.loads(args.report.read_text(encoding="utf-8"))))
+    except RuntimeError as exc:
+        raise ValueError(str(exc)) from exc
     if args.output:
         args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
     else:

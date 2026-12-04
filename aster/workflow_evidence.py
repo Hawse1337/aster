@@ -127,7 +127,8 @@ def replay_selected(case, profile, campaign_dir, run_id, archive_file, native_ch
     if profile.get("builder_sha256") and row.get("builder_sha256") != profile["builder_sha256"]:
         raise ValueError("full-model verification builder differs")
     archive = json.loads(Path(archive_file).read_text(encoding="utf-8"))
-    candidates = archive.get("entries", archive.get("runs", []))
+    candidates = list(archive.get("entries", archive.get("runs", [])))
+    candidates.extend(archive.get("screening_candidates", []))
     if not any(item.get("params") == row["params"] and item.get("status") == "COMPLETED"
                for item in candidates):
         raise ValueError("no completed search candidate matches this geometry")

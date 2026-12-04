@@ -69,6 +69,13 @@ Do **not** use it for GUI/HTTP work: the GUI is under validation and is not publ
 
 ## Quick checks
 
+For a new search plan, run `aster search init --case CASE --out plan.json`.
+Declare the physical features, coupled limits and paired controls in the plan, then run
+`aster search preflight --plan plan.json`. Check the proposed coverage and rejection counts
+before spending the solve budget. The `screen` and `refine` subcommands use the registered
+case and the approved builder configuration. A preflight report contains geometry proposals.
+Use `aster compare-strategies --help` for equal-budget policy comparisons.
+
 ```powershell
 aster version
 aster doctor                  # what is missing before a real campaign

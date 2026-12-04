@@ -151,8 +151,9 @@ def main(argv: list[str] | None = None) -> int:
     from .strategy_comparison import cli as comparison_arguments
     comparison_arguments(sub.add_parser("compare-strategies", help="compare search policies under equal budgets"))
 
-    from . import material_calibration, network_cascade, pattern_study, physics_contract
+    from . import material_calibration, network_cascade, pattern_study, physics_contract, search_cli
     for name, module, help_text in (
+        ("search", search_cli, "preview, screen, and refine a registered design space"),
         ("pattern-study", pattern_study, "score measured multi-frequency patterns and compare a baseline"),
         ("cascade", network_cascade, "cascade a two-port fixture and a one-port antenna"),
         ("material-calibration", material_calibration, "import frequency-dependent coupon measurements"),

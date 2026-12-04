@@ -56,6 +56,7 @@ def run_nsga3(
     seed: int = 0,
     budget: int | None = None,
     initial_params=None,
+    space=None,
 ) -> dict[str, Any]:
     """Run NSGA-III and return the evaluated archive plus generation history."""
     try:
@@ -68,10 +69,10 @@ def run_nsga3(
     evaluator = CachedEvaluator(case, executor, budget=budget)
     history: list[dict[str, Any]] = []
 
-    problem = _case_problem(case, evaluator)
+    problem = _case_problem(case, evaluator, space)
     directions = reference_directions(len(objectives), int(pop_size))
     algorithm = NSGA3(pop_size=int(pop_size), ref_dirs=directions,
-                      **_seeded_sampling(case, initial_params, int(pop_size), seed))
+                      **_seeded_sampling(case, initial_params, int(pop_size), seed, space))
     result = minimize(
         problem,
         algorithm,

@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.0.0 — 2026-12-04
+
+- Added declarative design-space checks for dependent bounds, conditional inputs,
+  derived physical features, and named pre-solve constraints.
+- Added coverage-aware screening, measured-elites search, and surrogate-assisted
+  exploration with explicit baseline and paired controls.
+- Added MOEA/D, BoTorch batch acquisition, multi-region local search, and an
+  automatic optimizer policy to the guarded command-line workflow.
+- Added equal-budget strategy comparisons and separated observations from
+  different evaluation protocols.
+- Improved approval recovery, run identity checks, and search-stage evidence
+  handling for the approved-builder workflow.
+- Integrated the study evidence tools with the local AEDT 2023 R1 deployment.
+- Offline suite: 1030 passed, 6 skipped, 107 subtests.
+
 ## 1.56.0 — 2026-12-02
 
 - Added `aster.physics_contract`: generic pre-registration contract with

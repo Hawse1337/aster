@@ -52,7 +52,7 @@ class CachedEvaluator:
         return entry
 
 
-def _case_problem(case: CaseSpec, evaluator: CachedEvaluator):
+def _case_problem(case: CaseSpec, evaluator: CachedEvaluator, design_space=None):
     """Map measured outcomes to the same minimisation problem for both NSGA variants."""
     from pymoo.core.problem import Problem  # noqa: PLC0415
 
@@ -63,7 +63,16 @@ def _case_problem(case: CaseSpec, evaluator: CachedEvaluator):
             f_values = []
             g_values = []
             for row in X:
-                entry = evaluator(space.from_vector(row))
+                if design_space is None:
+                    params = space.from_vector(row)
+                else:
+                    try:
+                        params = design_space.sample(row)
+                    except ValueError:
+                        f_values.append([MISSING_PENALTY] * len(case.objectives))
+                        g_values.append([MISSING_PENALTY] * (len(case.constraints) + 1))
+                        continue
+                entry = evaluator(params)
                 values = entry.objective_values(case.objectives)
                 f_row = []
                 for objective, value in zip(case.objectives, values):
@@ -88,7 +97,7 @@ def _case_problem(case: CaseSpec, evaluator: CachedEvaluator):
                        xl=np.zeros(len(space)), xu=np.ones(len(space)))
 
 
-def _seeded_sampling(case, initial_params, population, seed):
+def _seeded_sampling(case, initial_params, population, seed, design_space=None):
     """Mix verified screening geometries with seeded random exploration.
 
     Supplying no warm start leaves pymoo's original sampling untouched.
@@ -96,11 +105,15 @@ def _seeded_sampling(case, initial_params, population, seed):
     space = case.family.param_space
     points = []
     for params in initial_params or ():
-        clean = space.validate(dict(params))
-        vector = space.to_vector(clean)
-        # Some legacy explicit points lie between the case's discrete steps.
-        # Rounding them would seed a different antenna geometry.
-        if space.from_vector(vector) == clean and vector not in points:
+        try:
+            clean = space.validate(dict(params))
+            vector = list(design_space.to_unit(clean) if design_space is not None else space.to_vector(clean))
+            # Some legacy explicit points lie between the case's discrete steps.
+            # Rounding them would seed a different antenna geometry.
+            decoded = design_space.sample(vector) if design_space is not None else space.from_vector(vector)
+        except ValueError:
+            continue
+        if decoded == clean and vector not in points:
             points.append(vector)
         if len(points) >= max(1, population // 2):
             break
@@ -119,6 +132,7 @@ def run_nsga2(
     seed: int = 0,
     budget: int | None = None,
     initial_params=None,
+    space=None,
 ) -> dict[str, Any]:
     """Run NSGA-II and return the evaluated archive plus generation history."""
     try:
@@ -130,8 +144,8 @@ def run_nsga2(
     evaluator = CachedEvaluator(case, executor, budget=budget)
     history: list[dict[str, Any]] = []
 
-    problem = _case_problem(case, evaluator)
-    algorithm = NSGA2(pop_size=int(pop_size), **_seeded_sampling(case, initial_params, int(pop_size), seed))
+    problem = _case_problem(case, evaluator, space)
+    algorithm = NSGA2(pop_size=int(pop_size), **_seeded_sampling(case, initial_params, int(pop_size), seed, space))
     result = minimize(
         problem,
         algorithm,

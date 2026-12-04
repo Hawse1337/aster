@@ -23,7 +23,7 @@ import time
 from itertools import islice
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from .core import CaseSpec
 from .doe import plan_doe
@@ -219,6 +219,13 @@ class ApprovedBuilderExecutor:
         self.config = config
         if (config.pid is None) == (config.port is None):
             raise ValueError("ApprovedBuilderConfig needs exactly one explicit AEDT pid or grpc port")
+        builder_names = [config.param_map.get(param.name, param.name) for param in case.family.param_space]
+        if any(not isinstance(name, str) or not name.strip() for name in builder_names):
+            raise ValueError("mapped Builder parameter names must be nonempty strings")
+        if len(set(builder_names)) != len(builder_names):
+            raise ValueError("param_map maps multiple design parameters to the same Builder input")
+        if config.design and "design" in builder_names:
+            raise ValueError("mapped Builder parameter 'design' conflicts with config.design")
         if bridge is None:
             from .bridge import InProcessBridge  # noqa: PLC0415
 
@@ -317,6 +324,11 @@ class ApprovedBuilderExecutor:
                     "artifacts": result.get("artifacts"),
                     "artifact_warning": result.get("artifact_warning"),
                     "launched_session": result.get("launched_session"),
+                    "script_sha256": result.get("script_sha256") or (
+                        result["provenance"].get("script_sha256")
+                        if isinstance(result.get("provenance"), Mapping) else None
+                    ),
+                    "project_sha256": result.get("project_sha256"),
                     "result": result.get("result"),
                 },
                 "evidence": evidence,
@@ -332,9 +344,11 @@ def run_approved_campaign(
     budget: int = 2,
     seed: int = 0,
     candidates: Iterable[Mapping[str, Any]] | None = None,
+    next_batch: Callable[[list[dict], int], Iterable[Mapping[str, Any]]] | None = None,
     bridge: Any = None,
     require_acceptance: bool = True,
     executor: Any = None,
+    resume: bool = False,
 ) -> dict[str, Any]:
     """Run a small approved-builder campaign and write the completion gate.
 
@@ -347,6 +361,8 @@ def run_approved_campaign(
 
     if type(budget) is not int or budget < 0:
         raise ValueError("budget must be a nonnegative integer")
+    if resume and candidates is not None:
+        raise ValueError("resumed campaigns use their saved candidate queue")
     if candidates is not None:
         params_list = [dict(point) for point in islice(candidates, budget + 1)]
         if len(params_list) > budget:
@@ -375,19 +391,61 @@ def run_approved_campaign(
         bridge=bridge,
         executor=executor,
     )
-    manifest = new_manifest(
-        campaign_id=config.campaign_id,
-        optimizer="aster",
-        case_id=case.case_id,
-        builder_id=config.builder_id,
-        campaign_dir=campaign_dir,
-        source="aster",
-    )
-    write_manifest(campaign_dir, manifest)
-    for params in params_list:
-        record = runner.evaluate(params)
-        row = record.to_dict()
-        record_run(manifest, row)
+    manifest_path = campaign_dir / "optimization_manifest.json"
+    if resume:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if (manifest.get("campaign_id") != config.campaign_id or manifest.get("case_id") != case.case_id
+                or manifest.get("builder_id") != config.builder_id or manifest.get("campaign_budget") != budget
+                or manifest.get("status") != "waiting_for_approval"
+                or not isinstance(manifest.get("remaining_candidates"), list)
+                or not manifest["remaining_candidates"]):
+            raise ValueError("saved screening campaign cannot be resumed")
+        params_list = list(manifest["remaining_candidates"])
+        manifest["status"] = "running"
+        write_manifest(campaign_dir, manifest)
+        for row in manifest["runs"]:
+            if row.get("status") == "COMPLETED" and row.get("run_id"):
+                runner.archive.add(Evaluation(
+                    candidate_id=row["candidate_id"], family_id=case.family.family_id,
+                    params=row["params"], metrics=row["metrics"], feasible=row["feasible"],
+                    violations=row.get("violations") or {}, run_id=row["run_id"], status="COMPLETED",
+                ))
+    else:
+        manifest = new_manifest(
+            campaign_id=config.campaign_id,
+            optimizer="aster",
+            case_id=case.case_id,
+            builder_id=config.builder_id,
+            campaign_dir=campaign_dir,
+            source="aster",
+        )
+        manifest["campaign_budget"] = budget
+        manifest["remaining_candidates"] = params_list
+        write_manifest(campaign_dir, manifest)
+    while params_list:
+        while params_list:
+            params = params_list[0]
+            manifest["pending_candidate_id"] = case.make_candidate(params).candidate_id
+            write_manifest(campaign_dir, manifest)
+            record = runner.evaluate(params)
+            record_run(manifest, record.to_dict())
+            manifest.pop("pending_candidate_id", None)
+            if record.status == "APPROVAL_REQUIRED":
+                manifest["status"] = "waiting_for_approval"
+                write_manifest(campaign_dir, manifest)
+                break
+            params_list.pop(0)
+            manifest["remaining_candidates"] = params_list
+            write_manifest(campaign_dir, manifest)
+        if manifest["status"] == "waiting_for_approval":
+            break
+        remaining = budget - sum(row.get("status") != "APPROVAL_REQUIRED" for row in manifest["runs"])
+        if next_batch is None or remaining == 0:
+            break
+        params_list = list(islice(next_batch(manifest["runs"], remaining), remaining + 1))
+        if len(params_list) > remaining:
+            raise ValueError("adaptive screening batch exceeds remaining budget")
+        manifest["remaining_candidates"] = params_list
         write_manifest(campaign_dir, manifest)
     front = [asdict(entry) for entry in runner.archive.feasible_front()]
     manifest["pareto"] = front
@@ -399,7 +457,8 @@ def run_approved_campaign(
         "total_runs": len(manifest["runs"]),
         "note": "adapter-level acceptance; independent replay may still be required",
     }
-    manifest["status"] = "completed" if feasible else "failed"
+    if manifest["status"] != "waiting_for_approval":
+        manifest["status"] = "completed" if feasible else "failed"
     write_manifest(campaign_dir, manifest)
     gate = campaign_gate(
         campaign_dir,
