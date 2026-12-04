@@ -179,5 +179,3 @@ def grid_points(case, plan, *, max_candidates: int = 64) -> list[dict[str, Any]]
             point[param.name] = param.validate(value)
         points.append(point)
     return points
-
-\r\n
